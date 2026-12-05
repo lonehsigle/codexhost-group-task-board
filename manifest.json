@@ -1,0 +1,108 @@
+{
+  "manifestVersion": 2,
+  "id": "group-task-board",
+  "name": {
+    "en": "Group Task Board (MCP)",
+    "zh-CN": "群聊任务协同看板 (MCP)"
+  },
+  "version": "1.0.0",
+  "description": {
+    "en": "In-place group chat task board in the right sidebar backed by a local MCP server so humans and multi-agent teammates share live task ownership, blockers, and artifacts.",
+    "zh-CN": "内置本地 MCP 服务的群聊任务协同看板：在群聊右侧栏原地管理任务状态、分工交接、待办卡点与交付产物，并与所有群成员 Agent 实时联动。"
+  },
+  "details": {
+    "en": "Decouples group chat discussion (timeline) from live execution state (task board). Runs a single-instance Host backend exposing a standard local MCP Server (Streamable HTTP + Legacy SSE + optional stdio bridge) with 7 task tools scoped per group room, paired with a right-sidebar board tab inside Group Chat and a cross-room overview & MCP setup page.",
+    "zh-CN": "将多 Agent 群聊的过程讨论（时间线）与实时执行态势（任务看板）解耦。由共享 Host 单实例后端托管本地标准 MCP 服务（支持 Streamable HTTP、Legacy SSE 及 stdio 桥接），为每个群聊提供按 roomId 隔离的任务工具集，并在群聊右侧工作区栏挂载原生任务看板控件，同时提供跨群指挥台与一键 MCP 接入引导。"
+  },
+  "author": "lonehsigle",
+  "repository": "https://github.com/lonehsigle/codexhost-group-task-board",
+  "categories": ["workflow", "tools", "integrations"],
+  "icon": "assets/icon.png",
+  "screenshots": [
+    "assets/screenshot-sidebar.png",
+    "assets/screenshot-detail.png",
+    "assets/screenshot-page.png"
+  ],
+  "settingsSchema": [
+    {
+      "key": "mcpEnabled",
+      "type": "boolean",
+      "label": {
+        "en": "Enable local MCP server",
+        "zh-CN": "启用本地 MCP 服务"
+      },
+      "description": {
+        "en": "Expose per-room task board tools over localhost HTTP/SSE for Agent harnesses.",
+        "zh-CN": "在 127.0.0.1 上暴露按群聊隔离的任务看板 MCP 工具，供各 Agent Harness 调用。"
+      },
+      "default": true
+    },
+    {
+      "key": "mcpPort",
+      "type": "number",
+      "label": {
+        "en": "Local MCP port",
+        "zh-CN": "本地 MCP 监听端口"
+      },
+      "description": {
+        "en": "Loopback TCP port for http://127.0.0.1:<port>/mcp (1024–65535).",
+        "zh-CN": "用于 http://127.0.0.1:<port>/mcp 的本机回环端口（1024–65535）。"
+      },
+      "min": 1024,
+      "max": 65535,
+      "step": 1,
+      "default": 39741
+    },
+    {
+      "key": "mcpToken",
+      "type": "string",
+      "label": {
+        "en": "Optional MCP Bearer token",
+        "zh-CN": "可选 MCP 访问令牌 (Bearer Token)"
+      },
+      "description": {
+        "en": "Leave empty for loopback-only access without token, or set a shared secret to require Authorization: Bearer <token>.",
+        "zh-CN": "留空表示仅限本机回环访问；填写后要求 MCP 请求携带 Authorization: Bearer <token>。"
+      },
+      "placeholder": {
+        "en": "Optional secret token",
+        "zh-CN": "可选密钥（默认留空）"
+      },
+      "default": ""
+    },
+    {
+      "key": "pollIntervalSec",
+      "type": "number",
+      "label": {
+        "en": "Board auto-refresh interval (seconds)",
+        "zh-CN": "看板自动同步间隔（秒）"
+      },
+      "description": {
+        "en": "How often open board views check for MCP updates while visible (1–30s).",
+        "zh-CN": "面板可见时拉取 MCP 最新任务变更的频率（1–30 秒）。"
+      },
+      "min": 1,
+      "max": 30,
+      "step": 1,
+      "default": 2
+    }
+  ],
+  "web": {
+    "apiVersion": 1,
+    "entry": "web/index.mjs",
+    "style": "web/style.css"
+  },
+  "page": {
+    "apiVersion": 1,
+    "entry": "page/index.mjs",
+    "style": "page/style.css",
+    "title": {
+      "en": "Group Task Board",
+      "zh-CN": "群聊任务看板"
+    }
+  },
+  "backend": {
+    "apiVersion": 1,
+    "entry": "backend/index.mjs"
+  }
+}
