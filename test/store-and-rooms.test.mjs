@@ -17,6 +17,7 @@ import {
   stripGroupMentionLinks,
 } from "../backend/rooms.mjs";
 import {
+  computeTaskDependencyState,
   formatBoardMarkdownBrief,
   inferArtifactKind,
   summarizeBoardCounts,
@@ -316,6 +317,45 @@ test("TaskBoardStore handles priority, blockedBy dependencies, unblocking, clear
     // toJsonSafe guarantees no undefined or NaN survive for Host IPC serialization.
     const cleaned = toJsonSafe({ a: 1, b: undefined, c: Number.NaN, nested: { x: "ok", y: undefined } });
     assert.deepEqual(cleaned, { a: 1, nested: { x: "ok" } });
+
+    // Mixed numeric #shortId + free-text prerequisites
+    const mixed = await store.createTask(ROOM_ID, {
+      title: "Rollout production traffic",
+      status: "todo",
+      blockedBy: [
+        `#${c2.task.shortId}`,
+        "等待 API 网关限流配置审批",
+        "  等待 API 网关限流配置审批  ",
+        `#${c4.task.shortId}`,
+        "等待灰度放量窗口",
+      ],
+    });
+    assert.deepEqual(mixed.task.blockedBy, [
+      c2.task.shortId,
+      "等待 API 网关限流配置审批",
+      c4.task.shortId,
+      "等待灰度放量窗口",
+    ]);
+
+    const boardMixed = await store.getBoard(ROOM_ID);
+    const byShort = new Map(boardMixed.tasks.map((t) => [t.shortId, t]));
+    const depState = computeTaskDependencyState(mixed.task, byShort);
+    assert.equal(depState.hasDeps, true);
+    assert.deepEqual(depState.pendingDeps, [c2.task.shortId, c4.task.shortId]);
+    assert.deepEqual(depState.textDeps, ["等待 API 网关限流配置审批", "等待灰度放量窗口"]);
+    assert.equal(depState.ready, false);
+
+    // Completing numeric prerequisites while text prerequisites remain must NOT mark task as ready/unblocked.
+    await store.updateTask(ROOM_ID, c2.task.id, { status: "done" });
+    const doneC4 = await store.updateTask(ROOM_ID, c4.task.id, { status: "done" });
+    assert.equal(
+      doneC4.newlyUnblocked.some((u) => u.id === mixed.task.id),
+      false,
+    );
+
+    const mixedBrief = formatBoardMarkdownBrief(doneC4.board, null);
+    assert.match(mixedBrief, /等待 API 网关限流配置审批/);
+    assert.match(mixedBrief, /等待灰度放量窗口/);
   } finally {
     await rm(extDataDir, { recursive: true, force: true });
   }

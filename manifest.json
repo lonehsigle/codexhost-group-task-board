@@ -5,7 +5,7 @@
     "en": "Group Task Board (MCP)",
     "zh-CN": "群聊任务协同看板 (MCP)"
   },
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": {
     "en": "Group Chat task board with local MCP server, Leader Mode awareness, live member activity, shared memory sync, and direct @follow-up for CodexHost.",
     "zh-CN": "深度适配 CodexHost 群聊模式的任务协同看板 (MCP)：支持领队模式默认指派、成员实时运行态、共享群记忆同步、去 @ 安全简报、直发 @跟进与依赖编排。"

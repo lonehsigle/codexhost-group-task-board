@@ -52,6 +52,20 @@ function normalizeSettings(raw) {
   return { mcpEnabled, mcpPort, mcpToken, pollIntervalSec, defaultAssignLeader };
 }
 
+function settingsEqual(a, b) {
+  return (
+    a.mcpEnabled === b.mcpEnabled &&
+    a.mcpPort === b.mcpPort &&
+    a.mcpToken === b.mcpToken &&
+    a.pollIntervalSec === b.pollIntervalSec &&
+    a.defaultAssignLeader === b.defaultAssignLeader
+  );
+}
+
+function mcpSettingsChanged(a, b) {
+  return a.mcpEnabled !== b.mcpEnabled || a.mcpPort !== b.mcpPort || a.mcpToken !== b.mcpToken;
+}
+
 function buildProtocolBlock({ room, locale }) {
   const isZh = typeof locale === "string" && locale.toLowerCase().startsWith("zh");
   const roomId = room?.roomId || "<roomId>";
@@ -151,10 +165,21 @@ export async function activate(ctx) {
     }
   }
 
-  async function applyMcpConfig(nextSettings) {
-    settings = normalizeSettings(nextSettings);
-    if (settings.mcpEnabled) {
-      await mcp.start({ port: settings.mcpPort, token: settings.mcpToken });
+  async function applyMcpConfig(nextSettings, { force = false } = {}) {
+    const prev = settings;
+    const next = normalizeSettings(nextSettings);
+    settings = next;
+    const statusBefore = mcp.getStatus();
+    const needsMcpRestart =
+      force ||
+      mcpSettingsChanged(prev, next) ||
+      (next.mcpEnabled && !statusBefore.running) ||
+      (!next.mcpEnabled && statusBefore.running);
+    if (!needsMcpRestart) {
+      return;
+    }
+    if (next.mcpEnabled) {
+      await mcp.start({ port: next.mcpPort, token: next.mcpToken });
     } else {
       await mcp.stop();
     }
@@ -163,9 +188,9 @@ export async function activate(ctx) {
 
   try {
     const stored = await ctx.readSettings();
-    await applyMcpConfig(stored);
+    await applyMcpConfig(stored, { force: true });
   } catch {
-    await applyMcpConfig(DEFAULT_SETTINGS);
+    await applyMcpConfig(DEFAULT_SETTINGS, { force: true });
   }
 
   async function buildRoomSummaries() {
@@ -632,7 +657,7 @@ export async function activate(ctx) {
     const params = rawParams && typeof rawParams === "object" ? rawParams : {};
     const scopeId = typeof params.scopeId === "string" ? params.scopeId.trim() : "";
     if (!scopeId) throw new Error("scopeId is required");
-    const room = await bridge.enrichRoom(await getGroupRoom(hostDataDir, scopeId));
+    const room = await getGroupRoom(hostDataDir, scopeId);
     if (!room) throw new Error("System notices are only available for local Group Chat rooms.");
     const board = await store.getBoard(scopeId);
     const content =
@@ -671,12 +696,7 @@ export async function activate(ctx) {
     });
   });
 
-  ctx.handle("settings.apply", async (rawParams) => {
-    const input = rawParams && typeof rawParams === "object" ? rawParams : {};
-    const currentStored = await ctx.readSettings().catch(() => ({}));
-    const merged = normalizeSettings({ ...currentStored, ...input });
-    await ctx.writeSettings(merged);
-    await applyMcpConfig(merged);
+  function buildSettingsResponse() {
     return toJsonSafe({
       settings: {
         mcpEnabled: settings.mcpEnabled,
@@ -688,6 +708,33 @@ export async function activate(ctx) {
       mcp: mcp.getStatus(),
       stdioBridgePath,
     });
+  }
+
+  /**
+   * Non-persisting hot sync invoked by frontend `api.storage.onChange`.
+   * CRITICAL: Never calls `ctx.writeSettings()` here—otherwise Host bumps `settingsRevision`,
+   * emits `extensions-changed`, re-fires `storage.onChange`, and causes an infinite restart loop.
+   */
+  ctx.handle("settings.sync", async (rawParams) => {
+    const input = rawParams && typeof rawParams === "object" ? rawParams : {};
+    const currentStored = await ctx.readSettings().catch(() => settings);
+    const merged = normalizeSettings({ ...currentStored, ...input });
+    await applyMcpConfig(merged);
+    return buildSettingsResponse();
+  });
+
+  /** Persist explicit user setting edits (only writes to Host when normalized values actually changed). */
+  ctx.handle("settings.apply", async (rawParams) => {
+    const input = rawParams && typeof rawParams === "object" ? rawParams : {};
+    const { persist = true, ...settingPatch } = input;
+    const currentStoredRaw = await ctx.readSettings().catch(() => ({}));
+    const currentStored = normalizeSettings(currentStoredRaw);
+    const merged = normalizeSettings({ ...currentStored, ...settingPatch });
+    if (persist !== false && !settingsEqual(currentStored, merged)) {
+      await ctx.writeSettings(merged);
+    }
+    await applyMcpConfig(merged);
+    return buildSettingsResponse();
   });
 
   return async () => {

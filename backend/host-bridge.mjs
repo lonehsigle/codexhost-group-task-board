@@ -9,8 +9,22 @@ import {
 } from "./rooms.mjs";
 
 const CLI_CREDENTIALS_MAX_BYTES = 4_096;
-const BRIDGE_TIMEOUT_MS = 10_000;
+// Strictly shorter than CodexHost ExtensionBackendProcess's 10,000ms hard SIGKILL invoke timeout.
+const BRIDGE_TIMEOUT_MS = 6_500;
+const HOST_SERVICE_TIMEOUT_MS = 2_500;
 const ACTIVITY_CACHE_TTL_MS = 1_200;
+
+function withTimeout(promise, ms) {
+  let timer = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error("Host service call timed out"));
+    }, ms);
+  });
+  return Promise.race([Promise.resolve(promise), timeoutPromise]).finally(() => {
+    if (timer !== null) clearTimeout(timer);
+  });
+}
 
 /**
  * Read local CodexHost CLI credentials (`$CODEXHOST_DATA_DIR/cli-credentials.json`)
@@ -117,6 +131,7 @@ export class HostGroupBridge {
   #activityCache = { at: 0, value: null };
   #activityInflight = null;
   #harnessCache = new Map();
+  #harnessInflight = new Map();
 
   constructor({ hostDataDir, ctx = null }) {
     this.#hostDataDir = hostDataDir;
@@ -142,16 +157,18 @@ export class HostGroupBridge {
       return this.#activityCache.value;
     }
     if (this.#activityInflight) return this.#activityInflight;
-    this.#activityInflight = Promise.resolve()
-      .then(() => this.#ctx.activity.read())
+    this.#activityInflight = withTimeout(
+      Promise.resolve().then(() => this.#ctx.activity.read()),
+      HOST_SERVICE_TIMEOUT_MS,
+    )
       .then((snapshot) => {
         if (snapshot && typeof snapshot === "object") {
           this.#activityCache = { at: Date.now(), value: snapshot };
           return snapshot;
         }
-        return null;
+        return this.#activityCache.value;
       })
-      .catch(() => null)
+      .catch(() => this.#activityCache.value)
       .finally(() => {
         this.#activityInflight = null;
       });
@@ -196,26 +213,33 @@ export class HostGroupBridge {
     return map;
   }
 
-  /** Cached lookup of Harness display name via `ctx.harnesses.describe(id)`. */
+  /** Cached & inflight-deduped lookup of Harness display name via `ctx.harnesses.describe(id)`. */
   async describeHarness(harnessId) {
     if (!harnessId || typeof harnessId !== "string") return null;
     if (this.#harnessCache.has(harnessId)) return this.#harnessCache.get(harnessId);
     if (typeof this.#ctx?.harnesses?.describe !== "function") return null;
-    try {
-      const info = await this.#ctx.harnesses.describe(harnessId);
-      const result =
-        info && typeof info === "object"
-          ? {
-              id: info.id || harnessId,
-              name: typeof info.name === "string" && info.name.trim() ? info.name.trim() : harnessId,
-            }
-          : null;
-      this.#harnessCache.set(harnessId, result);
-      return result;
-    } catch {
-      this.#harnessCache.set(harnessId, null);
-      return null;
-    }
+    if (this.#harnessInflight.has(harnessId)) return this.#harnessInflight.get(harnessId);
+    const pending = withTimeout(
+      Promise.resolve().then(() => this.#ctx.harnesses.describe(harnessId)),
+      HOST_SERVICE_TIMEOUT_MS,
+    )
+      .then((info) => {
+        const result =
+          info && typeof info === "object"
+            ? {
+                id: info.id || harnessId,
+                name: typeof info.name === "string" && info.name.trim() ? info.name.trim() : harnessId,
+              }
+            : null;
+        this.#harnessCache.set(harnessId, result);
+        return result;
+      })
+      .catch(() => null)
+      .finally(() => {
+        this.#harnessInflight.delete(harnessId);
+      });
+    this.#harnessInflight.set(harnessId, pending);
+    return pending;
   }
 
   /** Enrich a normalized room's members with live runtime state and harness labels. */

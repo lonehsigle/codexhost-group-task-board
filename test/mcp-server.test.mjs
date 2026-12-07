@@ -375,6 +375,44 @@ test("McpTaskServer supports Streamable HTTP, 8 tools, slim roomTitle resolution
     assert.equal(createRes2.json.result.isError, false);
     assert.deepEqual(createRes2.json.result.structuredContent.task.blockedBy, [1]);
 
+    // Create a task #3 with mixed numeric + free-text prerequisites
+    const createRes3 = await rpc(
+      status.url,
+      {
+        jsonrpc: "2.0",
+        id: 42,
+        method: "tools/call",
+        params: {
+          name: "group_task_create",
+          arguments: {
+            roomTitle: "Architecture Squad",
+            title: "Open public release announcement",
+            assignee: "Codex Lead",
+            blockedBy: ["#2", "Wait for security sign-off"],
+          },
+        },
+      },
+      authHeaders,
+    );
+    assert.equal(createRes3.json.result.isError, false);
+    assert.deepEqual(createRes3.json.result.structuredContent.task.blockedBy, [
+      2,
+      "Wait for security sign-off",
+    ]);
+
+    const getMixedRes = await rpc(
+      status.url,
+      {
+        jsonrpc: "2.0",
+        id: 43,
+        method: "tools/call",
+        params: { name: "group_task_get", arguments: { roomId: ROOM_ID, task: "#3" } },
+      },
+      authHeaders,
+    );
+    assert.match(getMixedRes.json.result.content[0].text, /#2/);
+    assert.match(getMixedRes.json.result.content[0].text, /Wait for security sign-off/);
+
     // 4. group_task_get returns source message #5 excerpt & dependency info
     const getRes = await rpc(
       status.url,
@@ -451,7 +489,7 @@ test("McpTaskServer supports Streamable HTTP, 8 tools, slim roomTitle resolution
       authHeaders,
     );
     assert.equal(delRes.json.result.isError, false);
-    assert.equal((await store.getBoard(ROOM_ID)).tasks.length, 1);
+    assert.equal((await store.getBoard(ROOM_ID)).tasks.length, 2);
   } finally {
     await mcp.stop();
     await rm(hostDataDir, { recursive: true, force: true });
@@ -461,7 +499,9 @@ test("McpTaskServer supports Streamable HTTP, 8 tools, slim roomTitle resolution
 test("backend activate(ctx) integrates Host bridge (follow-up, system notice, shared memory sync), activity API, and JSON-safe RPCs", async () => {
   const { hostDataDir, extDataDir } = await setupFixture();
   const mockHost = await startMockHostExternalApi(hostDataDir);
-  let savedSettings = { mcpEnabled: true, mcpPort: 49842, mcpToken: "", pollIntervalSec: 2 };
+  let savedSettings = { mcpEnabled: true, mcpPort: 49842, mcpToken: "", pollIntervalSec: 2, defaultAssignLeader: true };
+  let writeSettingsCount = 0;
+  let describeHarnessCalls = 0;
   const handlers = new Map();
   let dispose;
   try {
@@ -471,6 +511,7 @@ test("backend activate(ctx) integrates Host bridge (follow-up, system notice, sh
       dataDir: extDataDir,
       readSettings: async () => savedSettings,
       writeSettings: async (next) => {
+        writeSettingsCount += 1;
         savedSettings = next;
         return savedSettings;
       },
@@ -487,7 +528,10 @@ test("backend activate(ctx) integrates Host bridge (follow-up, system notice, sh
         }),
       },
       harnesses: {
-        describe: async (id) => ({ id, name: id === "codex" ? "Codex" : "Claude Code" }),
+        describe: async (id) => {
+          describeHarnessCalls += 1;
+          return { id, name: id === "codex" ? "Codex" : "Claude Code" };
+        },
       },
       handle: (method, fn) => {
         handlers.set(method, fn);
@@ -575,12 +619,36 @@ test("backend activate(ctx) integrates Host bridge (follow-up, system notice, sh
     assert.equal(dispatched.dispatch.sent, true);
     assert.equal(dispatched.dispatch.targetName, "Codex Lead");
 
-    // System notice posts 0-token notice without @ mentions
+    // System notice posts 0-token notice without @ mentions, never writes settings or restarts MCP
+    const startedAtBeforeNotice = status.mcp.startedAt;
     const noticeRes = await handlers.get("group.postNotice")({ scopeId: ROOM_ID });
     strictJsonCheck(noticeRes);
     const noticeCall = mockHost.calls.filter((c) => c.url === "/v1/group/post").at(-1);
     assert.equal(noticeCall.body.notice, true);
     assert.doesNotMatch(noticeCall.body.content, /@Codex|@Claude/i);
+    assert.equal(writeSettingsCount, 0);
+
+    // Regression test: settings.sync (triggered by storage.onChange) must NEVER call writeSettings or restart MCP
+    const syncRes = await handlers.get("settings.sync")({ ...savedSettings });
+    strictJsonCheck(syncRes);
+    assert.equal(writeSettingsCount, 0);
+    assert.equal(syncRes.mcp.startedAt, startedAtBeforeNotice);
+
+    // No-op settings.apply must also skip writeSettings and keep MCP server running without restart
+    const noopApply = await handlers.get("settings.apply")({ mcpEnabled: true, mcpPort: 49842 });
+    strictJsonCheck(noopApply);
+    assert.equal(writeSettingsCount, 0);
+    assert.equal(noopApply.mcp.startedAt, startedAtBeforeNotice);
+
+    // Updating non-MCP setting (defaultAssignLeader) persists once but does NOT restart MCP server
+    const nonMcpApply = await handlers.get("settings.apply")({ defaultAssignLeader: false });
+    strictJsonCheck(nonMcpApply);
+    assert.equal(writeSettingsCount, 1);
+    assert.equal(nonMcpApply.settings.defaultAssignLeader, false);
+    assert.equal(nonMcpApply.mcp.startedAt, startedAtBeforeNotice);
+
+    // Concurrent describeHarness deduplication keeps Host IPC count minimal
+    assert.ok(describeHarnessCalls <= 2, `Expected <=2 harness IPC calls, got ${describeHarnessCalls}`);
 
     // Sync memory protocol is idempotent and preserves existing memory notes
     const memSync1 = await handlers.get("group.syncMemoryProtocol")({ scopeId: ROOM_ID, locale: "zh-CN" });
@@ -604,7 +672,7 @@ test("backend activate(ctx) integrates Host bridge (follow-up, system notice, sh
     // Manifest sanity check
     const manifest = JSON.parse(await readFile(path.resolve("manifest.json"), "utf8"));
     assert.equal(manifest.manifestVersion, 2);
-    assert.equal(manifest.version, "1.1.0");
+    assert.equal(manifest.version, "1.1.1");
   } finally {
     await dispose?.();
     await mockHost.close();

@@ -48,12 +48,20 @@ export function activate(api) {
       : null;
 
   // Keep backend MCP server in sync when users change settings in the extension detail modal.
+  // Use `settings.sync` (read-only / no writeSettings) and deduplicate identical payloads so
+  // `storage.onChange` can never trigger a `writeSettings -> extensions-changed` feedback loop.
   let syncingSettings = false;
+  let lastSyncedSettingsJson = null;
   const stopStorage = api.storage.onChange((values) => {
     if (syncingSettings || api.signal.aborted) return;
+    const normalized = JSON.stringify(cleanJson(values ?? {}));
+    if (normalized === lastSyncedSettingsJson) return;
+    lastSyncedSettingsJson = normalized;
     syncingSettings = true;
-    void invoke("settings.apply", values)
-      .catch(() => undefined)
+    void invoke("settings.sync", values)
+      .catch(() => {
+        lastSyncedSettingsJson = null;
+      })
       .finally(() => {
         syncingSettings = false;
       });

@@ -1,5 +1,9 @@
-import { readdir, readFile } from "node:fs/promises";
+import { open, readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
+
+const MESSAGE_TAIL_WINDOW_BYTES = 512 * 1024;
+const MESSAGE_QUERY_CACHE_MAX = 32;
+const messageQueryCache = new Map();
 
 export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 export const GROUP_MEMORY_DEFAULT_MAX_BYTES = 4_096;
@@ -580,16 +584,48 @@ function sanitizeStoredMessage(raw, maxExcerptLength = 280) {
   };
 }
 
+async function findExistingGroupFilePath(hostDataDir, fileName) {
+  const dirs = resolveGroupsDirectories(hostDataDir);
+  for (const dir of dirs) {
+    const full = path.join(dir, fileName);
+    try {
+      const info = await stat(full);
+      if (info.isFile()) return { filePath: full, mtimeMs: info.mtimeMs, size: info.size };
+    } catch {
+      // Try next candidate directory.
+    }
+  }
+  return null;
+}
+
+async function readTailText(filePath, size, maxBytes) {
+  if (size <= maxBytes) {
+    return { text: await readFile(filePath, "utf8"), truncatedHead: false };
+  }
+  const handle = await open(filePath, "r");
+  try {
+    const length = Math.min(size, maxBytes);
+    const buf = Buffer.allocUnsafe(length);
+    const { bytesRead } = await handle.read(buf, 0, length, size - length);
+    return { text: buf.subarray(0, bytesRead).toString("utf8"), truncatedHead: true };
+  } finally {
+    await handle.close();
+  }
+}
+
 /**
  * Read-only query over `<mapping-store>/groups/<roomId>.messages.jsonl`.
- * Tolerates corrupt trailing lines (same policy as CodexHost `GroupRooms`).
+ * Tolerates corrupt trailing lines (same policy as CodexHost `GroupRooms`),
+ * reads only a bounded tail window for recent-message queries on large rooms,
+ * and caches repeated queries when `(mtimeMs, size)` has not changed to protect
+ * the backend's 128 MiB heap budget.
  */
 export async function readGroupMessages(hostDataDir, roomId, options = {}) {
   if (typeof roomId !== "string" || !UUID_RE.test(roomId.trim())) {
     return { messages: [], totalCount: 0 };
   }
-  const found = await findExistingGroupFile(hostDataDir, `${roomId.trim()}.messages.jsonl`);
-  if (!found) return { messages: [], totalCount: 0 };
+  const meta = await findExistingGroupFilePath(hostDataDir, `${roomId.trim()}.messages.jsonl`);
+  if (!meta) return { messages: [], totalCount: 0 };
 
   const seqFilter =
     Array.isArray(options.seqs) && options.seqs.length > 0
@@ -608,10 +644,22 @@ export async function readGroupMessages(hostDataDir, roomId, options = {}) {
         ? seqFilter.size
         : 10;
 
-  const lines = found.text.split(/\r?\n/u);
+  const seqKey = seqFilter ? [...seqFilter].sort((a, b) => a - b).join(",") : "";
+  const cacheKey = `${meta.filePath}|${meta.mtimeMs}|${meta.size}|${seqKey}|${fromSeq ?? ""}|${toSeq ?? ""}|${limit}|${maxExcerptLength}`;
+  if (messageQueryCache.has(cacheKey)) {
+    return messageQueryCache.get(cacheKey);
+  }
+
+  const tailOnly = !seqFilter && fromSeq === null && toSeq === null;
+  const { text, truncatedHead } = tailOnly
+    ? await readTailText(meta.filePath, meta.size, MESSAGE_TAIL_WINDOW_BYTES)
+    : { text: await readFile(meta.filePath, "utf8"), truncatedHead: false };
+
+  const lines = text.split(/\r?\n/u);
+  const startIdx = truncatedHead && lines.length > 1 ? 1 : 0;
   const parsed = [];
-  for (const line of lines) {
-    const trimmed = line.trim();
+  for (let i = startIdx; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
     if (!trimmed) continue;
     try {
       const item = JSON.parse(trimmed);
@@ -628,7 +676,13 @@ export async function readGroupMessages(hostDataDir, roomId, options = {}) {
 
   const totalCount = parsed.length;
   const sliced = seqFilter ? parsed : parsed.slice(-limit);
-  return { messages: sliced, totalCount };
+  const result = { messages: sliced, totalCount };
+  if (messageQueryCache.size >= MESSAGE_QUERY_CACHE_MAX) {
+    const oldestKey = messageQueryCache.keys().next().value;
+    if (oldestKey !== undefined) messageQueryCache.delete(oldestKey);
+  }
+  messageQueryCache.set(cacheKey, result);
+  return result;
 }
 
 /**

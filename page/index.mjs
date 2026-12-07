@@ -382,7 +382,7 @@ export async function mount(root, api) {
           </main>
         </div>
 
-        <div class="gtb-toast" data-gtbp-toast hidden></div>
+        <div class="gtb-toast" data-gtbp-toast${state.toast ? "" : " hidden"}>${escapeHtml(state.toast ?? "")}</div>
       </div>
     `;
 
@@ -525,10 +525,39 @@ export async function mount(root, api) {
     render();
   });
 
+  let syncingSettings = false;
+  let lastSyncedSettingsJson = null;
   const stopStorage = api.storage.onChange((values) => {
-    void invoke("settings.apply", values)
-      .then(() => refreshOverview())
-      .catch(() => undefined);
+    if (disposed || syncingSettings) return;
+    const normalized = JSON.stringify(cleanJson(values ?? {}));
+    if (normalized === lastSyncedSettingsJson) return;
+    lastSyncedSettingsJson = normalized;
+    syncingSettings = true;
+    void invoke("settings.sync", values)
+      .then((res) => {
+        if (disposed || !state.overview || !res) return;
+        const prevMcp = state.overview.mcp;
+        const prevSettings = state.overview.settings;
+        const mcpChanged =
+          prevMcp?.running !== res.mcp?.running ||
+          prevMcp?.port !== res.mcp?.port ||
+          prevSettings?.mcpEnabled !== res.settings?.mcpEnabled ||
+          prevSettings?.hasToken !== res.settings?.hasToken;
+        state.overview = {
+          ...state.overview,
+          mcp: res.mcp ?? state.overview.mcp,
+          settings: res.settings ?? state.overview.settings,
+        };
+        if (mcpChanged) {
+          render();
+        }
+      })
+      .catch(() => {
+        lastSyncedSettingsJson = null;
+      })
+      .finally(() => {
+        syncingSettings = false;
+      });
   });
 
   await refreshOverview();

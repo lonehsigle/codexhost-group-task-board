@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | ![群聊右侧栏任务看板](assets/screenshot-sidebar.png) | ![任务详情与产物](assets/screenshot-detail.png) | ![跨群指挥台与 MCP 接入](assets/screenshot-page.png) |
 
-## 核心特性（v1.1.0 深度群聊适配）
+## 核心特性（v1.1.1 群聊协同与体验打磨）
 
 - **深度对齐 CodexHost 群聊协议与领队模式**：
   - **领队模式默认指派 & 接力状态感知**：自动读取群聊 `leaderMemberId`、`relayPaused`、`unmentionedPolicy`、`memoryVersion`、`memoryMaxBytes`、成员 `roleSnapshot`（角色名与 6 色徽标）与 `note`；开启领队模式时，成员列表置顶展示领队，新建任务与展开「选项」默认选中当前领队（可随时改选未分配或其他成员，也可在插件设置关闭 `defaultAssignLeader`），并支持勾选「创建后立即 @派发」、详情页一键「指派领队 / @领队协调」及 MCP 参数 `assignee: "leader"` / `"领队"` 别名解析。
@@ -22,7 +22,7 @@
   - **一键直发 `@跟进` 与 0-Token 系统公告**：在任务卡片直接向群聊发送带标准 `group-member://` 提及链接与 `replyToSeq` 的跟进消息（无本地桥接时无缝降级为复制 `@displayName` 文案）；支持一键将去 `@` 精简态势以 `notice: true` 发至群时间线（消耗 0 Token，不唤醒任何成员）。
   - **群消息原文联动**：只读读取 `<roomId>.messages.jsonl`，支持新建任务时从最近群消息快速关联 `sourceMessageSeq` 并自动带入附件，在任务详情中直接预览来源消息原文。
 - **串行依赖、优先级与右侧栏体验打磨**：
-  - 支持任务优先级（`high` / `normal` / `low`）与前置依赖（`blockedBy: [#1, #2]`），完成前置任务时自动提示刚刚解锁的下游可接力任务（契合 CodexHost 群聊串行步骤规则）。
+  - 支持任务优先级（`high` / `normal` / `low`）与多行前置依赖编辑器（右侧 `+` 图标快速新增多条 `#任务号` 或自定义文字前置条件、实时回显任务标题与状态、底部快捷关联未完成任务、卡片逐条分行展示），完成前置任务时自动提示刚刚解锁的下游可接力任务（契合 CodexHost 群聊串行步骤规则）。
   - 右侧工作区栏支持动态 Tab 标题角标（`context.setTitle`）、智能跟随当前群聊（同群内点击不同成员文件预览绝不打断编辑态，切群自动跟随且提供「回到当前群」快捷按钮）、内联二次确认防误删与一键清理已完成任务。
 - **单实例共享 Host 后端 + 本地标准 MCP 服务（零第三方依赖）**：
   - 默认监听 `127.0.0.1:39741`，同时支持 **Streamable HTTP (`POST/GET /mcp`)**、**Legacy SSE (`GET /sse` + `POST /messages`)** 及自动生成的 `mcp-stdio-bridge.mjs`。
@@ -31,7 +31,7 @@
 ## 安装方式
 
 1. **从插件市场安装**：在 CodexHost Web「插件」中心或 Desktop「设置 → 插件」搜索 **群聊任务协同看板 (MCP)** 一键安装。
-2. **手动导入 Release 包**：从 [Releases](https://github.com/lonehsigle/codexhost-group-task-board/releases/latest) 下载 `group-task-board-v1.1.0.zip`，在插件中心点击「导入插件」上传即可自动启用。
+2. **手动导入 Release 包**：从 [Releases](https://github.com/lonehsigle/codexhost-group-task-board/releases/latest) 下载 `group-task-board-v1.1.1.zip`，在插件中心点击「导入插件」上传即可自动启用。
 
 ## MCP 接入方式
 
@@ -66,5 +66,5 @@
 
 ```bash
 npm test      # 运行存储、群聊解析、官方桥接、MCP 8 工具与后端 RPC 全套单测
-npm run pack  # 打包 dist/package/ 与 dist/group-task-board-v1.1.0.zip
+npm run pack  # 打包 dist/package/ 与 dist/group-task-board-v1.1.1.zip
 ```

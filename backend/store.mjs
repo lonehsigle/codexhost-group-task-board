@@ -11,6 +11,7 @@ export const MAX_NOTE_LENGTH = 500;
 export const MAX_DETAIL_LENGTH = 8_000;
 export const MAX_ARTIFACTS = 12;
 export const MAX_BLOCKED_BY = 10;
+export const MAX_BLOCKED_BY_TEXT_LENGTH = 200;
 export const MAX_ARTIFACT_PATH_LENGTH = 4_096;
 export const MAX_ARTIFACT_LABEL_LENGTH = 120;
 
@@ -114,25 +115,32 @@ export function normalizeArtifactsList(list) {
 
 export function normalizeBlockedByList(list, selfShortId = null) {
   if (!Array.isArray(list)) return [];
-  const seen = new Set();
+  const seenKeys = new Set();
   const out = [];
   for (const raw of list) {
-    let num = null;
+    let item = null;
     if (typeof raw === "number" && Number.isInteger(raw) && raw > 0) {
-      num = raw;
+      if (raw !== selfShortId) item = raw;
     } else if (typeof raw === "string") {
-      const match = /^#?(\d+)$/u.exec(raw.trim());
-      if (match) {
-        const parsed = Number.parseInt(match[1], 10);
-        if (Number.isInteger(parsed) && parsed > 0) num = parsed;
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      const shortMatch = /^#?(\d+)$/u.exec(trimmed);
+      if (shortMatch) {
+        const parsed = Number.parseInt(shortMatch[1], 10);
+        if (Number.isInteger(parsed) && parsed > 0 && parsed !== selfShortId) {
+          item = parsed;
+        }
+      } else {
+        item = trimmed.slice(0, MAX_BLOCKED_BY_TEXT_LENGTH);
       }
     }
-    if (num === null || num === selfShortId || seen.has(num)) continue;
-    seen.add(num);
-    out.push(num);
+    if (item === null) continue;
+    const key = typeof item === "number" ? `n:${item}` : `s:${item.toLowerCase()}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    out.push(item);
     if (out.length >= MAX_BLOCKED_BY) break;
   }
-  out.sort((a, b) => a - b);
   return out;
 }
 
@@ -306,22 +314,30 @@ export function resolveActorDisplay(actor, room = null) {
 /** Compute dependency readiness for a task relative to all tasks on the board. */
 export function computeTaskDependencyState(task, tasksByShortId) {
   const deps = Array.isArray(task.blockedBy) ? task.blockedBy : [];
-  if (deps.length === 0) return { hasDeps: false, pendingDeps: [], resolvedDeps: [], ready: true };
+  if (deps.length === 0) {
+    return { hasDeps: false, pendingDeps: [], resolvedDeps: [], textDeps: [], ready: true };
+  }
   const pendingDeps = [];
   const resolvedDeps = [];
-  for (const depId of deps) {
-    const depTask = tasksByShortId.get(depId);
-    if (!depTask || depTask.status === "done" || depTask.status === "cancelled") {
-      resolvedDeps.push(depId);
-    } else {
-      pendingDeps.push(depId);
+  const textDeps = [];
+  for (const dep of deps) {
+    if (typeof dep === "number") {
+      const depTask = tasksByShortId.get(dep);
+      if (!depTask || depTask.status === "done" || depTask.status === "cancelled") {
+        resolvedDeps.push(dep);
+      } else {
+        pendingDeps.push(dep);
+      }
+    } else if (typeof dep === "string" && dep.trim()) {
+      textDeps.push(dep.trim());
     }
   }
   return {
-    hasDeps: true,
+    hasDeps: pendingDeps.length > 0 || resolvedDeps.length > 0 || textDeps.length > 0,
     pendingDeps,
     resolvedDeps,
-    ready: pendingDeps.length === 0,
+    textDeps,
+    ready: pendingDeps.length === 0 && textDeps.length === 0,
   };
 }
 
@@ -424,8 +440,12 @@ export function formatBoardMarkdownBrief(board, room = null, options = {}) {
 
     const depState = computeTaskDependencyState(task, byShortId);
     if (depState.hasDeps && task.status !== "done" && task.status !== "cancelled") {
-      if (depState.pendingDeps.length > 0) {
-        parts.push(`[waits ${depState.pendingDeps.map((n) => `#${n}`).join(",")}]`);
+      const waitTokens = [
+        ...depState.pendingDeps.map((n) => `#${n}`),
+        ...depState.textDeps,
+      ];
+      if (waitTokens.length > 0) {
+        parts.push(`[waits ${waitTokens.join("; ")}]`);
       } else {
         parts.push("[deps ready]");
       }

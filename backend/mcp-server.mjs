@@ -23,7 +23,7 @@ import {
 
 const SERVER_INFO = {
   name: "codexhost-group-task-board",
-  version: "1.1.0",
+  version: "1.1.1",
 };
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-03-26", "2024-11-05", "2025-06-18"]);
 const MAX_BODY_BYTES = 1024 * 1024;
@@ -174,7 +174,8 @@ export const MCP_TOOL_DEFINITIONS = [
         },
         blockedBy: {
           type: "array",
-          description: "Optional list of prerequisite task shortIds (e.g. [1, 2] or ['#1']) for ordered steps.",
+          description:
+            "Optional list of prerequisite task shortIds (e.g. [1, '#2']) or text prerequisites for ordered steps.",
           items: { oneOf: [{ type: "integer", minimum: 1 }, { type: "string" }] },
         },
         assignee: {
@@ -227,7 +228,7 @@ export const MCP_TOOL_DEFINITIONS = [
         priority: { type: "string", enum: TASK_PRIORITIES },
         blockedBy: {
           type: ["array", "null"],
-          description: "Replace prerequisite task shortIds, or pass null/[] to clear.",
+          description: "Replace prerequisite task shortIds or text prerequisites, or pass null/[] to clear.",
           items: { oneOf: [{ type: "integer", minimum: 1 }, { type: "string" }] },
         },
         assignee: {
@@ -389,6 +390,7 @@ export class McpTaskServer {
   #error = null;
   #sseClients = new Map();
   #httpSessions = new Set();
+  #lifecycleQueue = Promise.resolve();
 
   constructor({ store, hostDataDir, bridge = null }) {
     this.#store = store;
@@ -412,13 +414,48 @@ export class McpTaskServer {
     });
   }
 
-  async start({ port, token = "" }) {
-    await this.stop();
-    this.#token = typeof token === "string" ? token.trim() : "";
+  #runLifecycle(fn) {
+    const run = this.#lifecycleQueue.then(fn, fn);
+    this.#lifecycleQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  start({ port, token = "" }) {
+    return this.#runLifecycle(() => this.#startInternal({ port, token }));
+  }
+
+  async #startInternal({ port, token = "" }) {
+    const normalizedToken = typeof token === "string" ? token.trim() : "";
+    if (
+      this.#server &&
+      this.#server.listening &&
+      port !== 0 &&
+      this.#port === port &&
+      this.#token === normalizedToken
+    ) {
+      return this.getStatus();
+    }
+    await this.#stopInternal();
+    this.#token = normalizedToken;
     this.#error = null;
 
     const server = createServer((req, res) => {
-      void this.#handleHttp(req, res);
+      void this.#handleHttp(req, res).catch((error) => {
+        try {
+          if (!res.headersSent) {
+            writeJson(res, 500, {
+              error: error instanceof Error ? error.message : "Internal MCP server error",
+            });
+          } else if (!res.writableEnded) {
+            res.end();
+          }
+        } catch {
+          // Ignore write errors on already-closed sockets.
+        }
+      });
     });
 
     try {
@@ -428,6 +465,9 @@ export class McpTaskServer {
           server.off("error", reject);
           resolve();
         });
+      });
+      server.on("error", (err) => {
+        this.#error = err instanceof Error ? err.message : String(err);
       });
       const address = server.address();
       this.#port = typeof address === "object" && address ? address.port : port;
@@ -448,7 +488,11 @@ export class McpTaskServer {
     }
   }
 
-  async stop() {
+  stop() {
+    return this.#runLifecycle(() => this.#stopInternal());
+  }
+
+  async #stopInternal() {
     for (const client of this.#sseClients.values()) {
       clearInterval(client.heartbeat);
       try {
@@ -738,9 +782,12 @@ export class McpTaskServer {
       ];
       if (depState.hasDeps) {
         const depSummary = t.blockedBy
-          .map((depId) => {
-            const dep = byShortId.get(depId);
-            return dep ? `#${depId} [${dep.status}] ${dep.title}` : `#${depId} [missing]`;
+          .map((dep) => {
+            if (typeof dep === "number") {
+              const foundDep = byShortId.get(dep);
+              return foundDep ? `#${dep} [${foundDep.status}] ${foundDep.title}` : `#${dep} [missing]`;
+            }
+            return dep;
           })
           .join("; ");
         lines.push(`- **Dependencies (blockedBy)**: ${depSummary} (${depState.ready ? "all ready" : "waiting"})`);
@@ -1145,7 +1192,15 @@ export class McpTaskServer {
         });
         res.write(": connected\n\n");
         const heartbeat = setInterval(() => {
-          if (!res.writableEnded) res.write(": ping\n\n");
+          if (res.writableEnded || res.destroyed) {
+            clearInterval(heartbeat);
+            return;
+          }
+          try {
+            res.write(": ping\n\n");
+          } catch {
+            clearInterval(heartbeat);
+          }
         }, 25_000);
         req.on("close", () => {
           clearInterval(heartbeat);
