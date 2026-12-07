@@ -527,13 +527,16 @@ export async function mount(root, api) {
 
   let syncingSettings = false;
   let lastSyncedSettingsJson = null;
-  const stopStorage = api.storage.onChange((values) => {
-    if (disposed || syncingSettings) return;
-    const normalized = JSON.stringify(cleanJson(values ?? {}));
+  let pendingSettingsValues = null;
+  const flushSettingsSync = () => {
+    if (disposed || syncingSettings || pendingSettingsValues === null) return;
+    const nextValues = pendingSettingsValues;
+    pendingSettingsValues = null;
+    const normalized = JSON.stringify(cleanJson(nextValues ?? {}));
     if (normalized === lastSyncedSettingsJson) return;
     lastSyncedSettingsJson = normalized;
     syncingSettings = true;
-    void invoke("settings.sync", values)
+    void invoke("settings.sync", nextValues)
       .then((res) => {
         if (disposed || !state.overview || !res) return;
         const prevMcp = state.overview.mcp;
@@ -553,11 +556,21 @@ export async function mount(root, api) {
         }
       })
       .catch(() => {
-        lastSyncedSettingsJson = null;
+        if (lastSyncedSettingsJson === normalized) {
+          lastSyncedSettingsJson = null;
+        }
       })
       .finally(() => {
         syncingSettings = false;
+        if (pendingSettingsValues !== null && !disposed) {
+          flushSettingsSync();
+        }
       });
+  };
+  const stopStorage = api.storage.onChange((values) => {
+    if (disposed) return;
+    pendingSettingsValues = values ?? {};
+    flushSettingsSync();
   });
 
   await refreshOverview();

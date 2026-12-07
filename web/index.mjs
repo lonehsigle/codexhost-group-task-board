@@ -52,19 +52,32 @@ export function activate(api) {
   // `storage.onChange` can never trigger a `writeSettings -> extensions-changed` feedback loop.
   let syncingSettings = false;
   let lastSyncedSettingsJson = null;
-  const stopStorage = api.storage.onChange((values) => {
-    if (syncingSettings || api.signal.aborted) return;
-    const normalized = JSON.stringify(cleanJson(values ?? {}));
+  let pendingSettingsValues = null;
+  const flushSettingsSync = () => {
+    if (syncingSettings || api.signal.aborted || pendingSettingsValues === null) return;
+    const nextValues = pendingSettingsValues;
+    pendingSettingsValues = null;
+    const normalized = JSON.stringify(cleanJson(nextValues ?? {}));
     if (normalized === lastSyncedSettingsJson) return;
     lastSyncedSettingsJson = normalized;
     syncingSettings = true;
-    void invoke("settings.sync", values)
+    void invoke("settings.sync", nextValues)
       .catch(() => {
-        lastSyncedSettingsJson = null;
+        if (lastSyncedSettingsJson === normalized) {
+          lastSyncedSettingsJson = null;
+        }
       })
       .finally(() => {
         syncingSettings = false;
+        if (pendingSettingsValues !== null && !api.signal.aborted) {
+          flushSettingsSync();
+        }
       });
+  };
+  const stopStorage = api.storage.onChange((values) => {
+    if (api.signal.aborted) return;
+    pendingSettingsValues = values ?? {};
+    flushSettingsSync();
   });
   api.track(stopStorage);
 

@@ -395,7 +395,8 @@ export function summarizeBoardCounts(tasks) {
 export function formatBoardMarkdownBrief(board, room = null, options = {}) {
   const compact = options.compact === true;
   const counts = summarizeBoardCounts(board.tasks);
-  const byShortId = new Map(board.tasks.map((t) => [t.shortId, t]));
+  const depSourceTasks = Array.isArray(options.allTasks) ? options.allTasks : board.tasks;
+  const byShortId = new Map(depSourceTasks.map((t) => [t.shortId, t]));
   const leader = room ? getRoomLeader(room) : null;
   const title = room ? `${room.title} (${room.roomId})` : board.scopeId;
 
@@ -672,7 +673,8 @@ export class TaskBoardStore {
         createdBy: actor,
         assignedBy: assignee ? actor : null,
         updatedBy: actor,
-        needsHuman: input.needsHuman === true,
+        needsHuman:
+          status === "done" || status === "cancelled" ? false : input.needsHuman === true,
         progressNote,
         detail,
         artifacts,
@@ -778,7 +780,8 @@ export class TaskBoardStore {
       }
 
       if (patch.needsHuman !== undefined) {
-        const flag = patch.needsHuman === true;
+        const isTerminal = next.status === "done" || next.status === "cancelled";
+        const flag = isTerminal ? false : patch.needsHuman === true;
         if (flag !== next.needsHuman) {
           next.needsHuman = flag;
           changed = true;

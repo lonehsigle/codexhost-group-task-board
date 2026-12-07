@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -7,11 +8,13 @@ import test from "node:test";
 import { activate } from "../backend/index.mjs";
 import { HostGroupBridge } from "../backend/host-bridge.mjs";
 import { McpTaskServer } from "../backend/mcp-server.mjs";
+import { buildStdioBridgeScript } from "../backend/stdio-bridge-template.mjs";
 import { TaskBoardStore } from "../backend/store.mjs";
 
 const ROOM_ID = "22222222-2222-4222-8222-222222222222";
 const CODEX_MEMBER_ID = "11111111-aaaa-4111-8111-111111111111";
 const CLAUDE_MEMBER_ID = "22222222-bbbb-4222-8222-222222222222";
+const REMOVED_MEMBER_ID = "33333333-cccc-4333-8333-333333333333";
 
 async function setupFixture() {
   const hostDataDir = await mkdtemp(path.join(os.tmpdir(), "gtb-mcp-"));
@@ -66,6 +69,14 @@ async function setupFixture() {
             avatar: "builtin:reviewer-otter",
             accentColor: "rose",
           },
+        },
+        {
+          memberId: REMOVED_MEMBER_ID,
+          handle: "ghost",
+          displayName: "Ghost Former",
+          threadId: "thread-ghost-1",
+          harnessId: "codex",
+          status: "removed",
         },
       ],
     }),
@@ -413,6 +424,45 @@ test("McpTaskServer supports Streamable HTTP, 8 tools, slim roomTitle resolution
     assert.match(getMixedRes.json.result.content[0].text, /#2/);
     assert.match(getMixedRes.json.result.content[0].text, /Wait for security sign-off/);
 
+    // Regression: filtered group_task_list MUST still see open upstream #1 and report [waits #1], not [deps ready]!
+    const filteredTodoList = await rpc(
+      status.url,
+      {
+        jsonrpc: "2.0",
+        id: 421,
+        method: "tools/call",
+        params: {
+          name: "group_task_list",
+          arguments: { roomId: ROOM_ID, status: "todo", assignee: "Codex Lead" },
+        },
+      },
+      authHeaders,
+    );
+    assert.equal(filteredTodoList.json.result.isError, false);
+    assert.match(filteredTodoList.json.result.content[0].text, /\[waits #1\]/);
+    assert.doesNotMatch(filteredTodoList.json.result.content[0].text, /\[deps ready\]/);
+
+    // Regression: group_task_update without actor/threadId/you defaults updatedBy to "agent", not "human"
+    const anonUpdate = await rpc(
+      status.url,
+      {
+        jsonrpc: "2.0",
+        id: 422,
+        method: "tools/call",
+        params: {
+          name: "group_task_update",
+          arguments: {
+            roomId: ROOM_ID,
+            task: "#2",
+            progressNote: "Queued by MCP worker",
+          },
+        },
+      },
+      authHeaders,
+    );
+    assert.equal(anonUpdate.json.result.isError, false);
+    assert.equal(anonUpdate.json.result.structuredContent.task.updatedBy, "agent");
+
     // 4. group_task_get returns source message #5 excerpt & dependency info
     const getRes = await rpc(
       status.url,
@@ -490,6 +540,40 @@ test("McpTaskServer supports Streamable HTTP, 8 tools, slim roomTitle resolution
     );
     assert.equal(delRes.json.result.isError, false);
     assert.equal((await store.getBoard(ROOM_ID)).tasks.length, 2);
+
+    // Regression: stdio bridge converts HTTP 401/non-2xx into a valid JSON-RPC -32000 error with matching id
+    const bridgeFile = path.join(extDataDir, "mcp-stdio-bridge-test.mjs");
+    await writeFile(bridgeFile, buildStdioBridgeScript(), "utf8");
+    const bridgeStdout = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [bridgeFile], {
+        env: {
+          ...process.env,
+          GROUP_TASK_BOARD_MCP_URL: status.url,
+          GROUP_TASK_BOARD_MCP_TOKEN: "wrong-token",
+        },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      let out = "";
+      let err = "";
+      child.stdout.on("data", (chunk) => {
+        out += chunk.toString("utf8");
+      });
+      child.stderr.on("data", (chunk) => {
+        err += chunk.toString("utf8");
+      });
+      child.on("error", reject);
+      child.on("close", (code) => {
+        if (code !== 0) reject(new Error(`Bridge exited ${code}: ${err}`));
+        else resolve(out);
+      });
+      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 77, method: "ping" })}\n`);
+      child.stdin.end();
+    });
+    const bridgeReply = JSON.parse(bridgeStdout.trim());
+    assert.equal(bridgeReply.jsonrpc, "2.0");
+    assert.equal(bridgeReply.id, 77);
+    assert.equal(bridgeReply.error.code, -32000);
+    assert.match(bridgeReply.error.message, /HTTP 401/);
   } finally {
     await mcp.stop();
     await rm(hostDataDir, { recursive: true, force: true });
@@ -662,17 +746,39 @@ test("backend activate(ctx) integrates Host bridge (follow-up, system notice, sh
     assert.equal(memSync2.updated, false);
     assert.equal(memSync2.memoryVersion, 2);
 
+    // Regression: group.postFollowUp must ignore removed assignees and fall back to the active room leader
+    const removedAssigned = await handlers.get("task.create")({
+      scopeId: ROOM_ID,
+      title: "Orphaned task owned by removed member",
+      assignee: REMOVED_MEMBER_ID,
+      notifyGroup: true,
+      locale: "zh-CN",
+    });
+    strictJsonCheck(removedAssigned);
+    assert.equal(removedAssigned.dispatch.sent, true);
+    assert.equal(removedAssigned.dispatch.targetName, "Codex Lead");
+
+    const removedFollowUp = await handlers.get("group.postFollowUp")({
+      scopeId: ROOM_ID,
+      taskId: removedAssigned.task.id,
+      locale: "zh-CN",
+    });
+    strictJsonCheck(removedFollowUp);
+    assert.equal(removedFollowUp.targetName, "Codex Lead");
+    const lastPostCall = mockHost.calls.filter((c) => c.url === "/v1/group/post").at(-1);
+    assert.deepEqual(lastPostCall.body.targetMemberIds, [CODEX_MEMBER_ID]);
+
     // Clear completed tasks
     await handlers.get("task.update")({ scopeId: ROOM_ID, taskId: created.task.id, patch: { status: "done" } });
     const cleared = await handlers.get("tasks.clearCompleted")({ scopeId: ROOM_ID });
     strictJsonCheck(cleared);
     assert.equal(cleared.removedCount, 1);
-    assert.equal(cleared.board.tasks.length, 1);
+    assert.equal(cleared.board.tasks.length, 2);
 
     // Manifest sanity check
     const manifest = JSON.parse(await readFile(path.resolve("manifest.json"), "utf8"));
     assert.equal(manifest.manifestVersion, 2);
-    assert.equal(manifest.version, "1.1.1");
+    assert.equal(manifest.version, "1.1.2");
   } finally {
     await dispose?.();
     await mockHost.close();

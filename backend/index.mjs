@@ -489,7 +489,9 @@ export async function activate(ctx) {
     });
     let dispatchResult = null;
     if (params.notifyGroup === true && room) {
-      const dispatchTarget = resolvedMember ?? getRoomLeader(room);
+      const dispatchTarget =
+        (resolvedMember && resolvedMember.status !== "removed" ? resolvedMember : null) ??
+        getRoomLeader(room);
       try {
         const content = buildDirectFollowUpMessage({
           task,
@@ -623,7 +625,10 @@ export async function activate(ctx) {
         null;
     }
     if (!targetMember && found.task.assignee) {
-      targetMember = resolveMemberRef(room, found.task.assignee);
+      const resolved = resolveMemberRef(room, found.task.assignee);
+      if (resolved && resolved.status !== "removed") {
+        targetMember = resolved;
+      }
     }
     if (!targetMember) {
       targetMember = getRoomLeader(room);

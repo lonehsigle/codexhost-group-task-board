@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | ![群聊右侧栏任务看板](assets/screenshot-sidebar.png) | ![任务详情与产物](assets/screenshot-detail.png) | ![跨群指挥台与 MCP 接入](assets/screenshot-page.png) |
 
-## 核心特性（v1.1.1 群聊协同与体验打磨）
+## 核心特性（v1.1.2 群聊协同与稳定性打磨）
 
 - **深度对齐 CodexHost 群聊协议与领队模式**：
   - **领队模式默认指派 & 接力状态感知**：自动读取群聊 `leaderMemberId`、`relayPaused`、`unmentionedPolicy`、`memoryVersion`、`memoryMaxBytes`、成员 `roleSnapshot`（角色名与 6 色徽标）与 `note`；开启领队模式时，成员列表置顶展示领队，新建任务与展开「选项」默认选中当前领队（可随时改选未分配或其他成员，也可在插件设置关闭 `defaultAssignLeader`），并支持勾选「创建后立即 @派发」、详情页一键「指派领队 / @领队协调」及 MCP 参数 `assignee: "leader"` / `"领队"` 别名解析。
@@ -31,7 +31,7 @@
 ## 安装方式
 
 1. **从插件市场安装**：在 CodexHost Web「插件」中心或 Desktop「设置 → 插件」搜索 **群聊任务协同看板 (MCP)** 一键安装。
-2. **手动导入 Release 包**：从 [Releases](https://github.com/lonehsigle/codexhost-group-task-board/releases/latest) 下载 `group-task-board-v1.1.1.zip`，在插件中心点击「导入插件」上传即可自动启用。
+2. **手动导入 Release 包**：从 [Releases](https://github.com/lonehsigle/codexhost-group-task-board/releases/latest) 下载 `group-task-board-v1.1.2.zip`，在插件中心点击「导入插件」上传即可自动启用。
 
 ## MCP 接入方式
 
@@ -66,5 +66,5 @@
 
 ```bash
 npm test      # 运行存储、群聊解析、官方桥接、MCP 8 工具与后端 RPC 全套单测
-npm run pack  # 打包 dist/package/ 与 dist/group-task-board-v1.1.1.zip
+npm run pack  # 打包 dist/package/ 与 dist/group-task-board-v1.1.2.zip
 ```

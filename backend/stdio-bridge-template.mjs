@@ -57,6 +57,12 @@ async function forwardMessage(rawLine) {
     if (nextSession) sessionId = nextSession;
     if (response.status === 202 || response.status === 204) return;
     const text = await response.text();
+    if (!response.ok) {
+      const snippet = text.trim().slice(0, 300);
+      throw new Error(
+        \`HTTP \${response.status}\${response.statusText ? \` \${response.statusText}\` : ""}\${snippet ? \`: \${snippet}\` : ""}\`,
+      );
+    }
     if (!text.trim()) return;
     process.stdout.write(\`\${text.trim()}\\n\`);
   } catch (error) {
@@ -66,7 +72,7 @@ async function forwardMessage(rawLine) {
         id: parsed.id,
         error: {
           code: -32000,
-          message: \`Group Task Board MCP backend unreachable (\${url}): \${error instanceof Error ? error.message : String(error)}\`,
+          message: \`Group Task Board MCP error (\${url}): \${error instanceof Error ? error.message : String(error)}\`,
         },
       };
       process.stdout.write(\`\${JSON.stringify(errReply)}\\n\`);

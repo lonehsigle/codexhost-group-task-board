@@ -356,6 +356,60 @@ test("TaskBoardStore handles priority, blockedBy dependencies, unblocking, clear
     const mixedBrief = formatBoardMarkdownBrief(doneC4.board, null);
     assert.match(mixedBrief, /等待 API 网关限流配置审批/);
     assert.match(mixedBrief, /等待灰度放量窗口/);
+
+    // Regression: terminal status always clears needsHuman even when patch also passes needsHuman: true
+    const nhTask = await store.createTask(ROOM_ID, {
+      title: "Needs decision before finish",
+      status: "in_progress",
+      needsHuman: true,
+    });
+    assert.equal(nhTask.task.needsHuman, true);
+    const closedWithFlag = await store.updateTask(ROOM_ID, nhTask.task.id, {
+      status: "done",
+      needsHuman: true,
+      actor: "human",
+    });
+    assert.equal(closedWithFlag.task.status, "done");
+    assert.equal(closedWithFlag.task.needsHuman, false);
+    const keepClosed = await store.updateTask(ROOM_ID, nhTask.task.id, {
+      needsHuman: true,
+      actor: "human",
+    });
+    assert.equal(keepClosed.task.needsHuman, false);
+    const reopened = await store.updateTask(ROOM_ID, nhTask.task.id, {
+      status: "in_progress",
+      needsHuman: true,
+      actor: "human",
+    });
+    assert.equal(reopened.task.status, "in_progress");
+    assert.equal(reopened.task.needsHuman, true);
+    const createdDoneWithFlag = await store.createTask(ROOM_ID, {
+      title: "Already finished",
+      status: "cancelled",
+      needsHuman: true,
+    });
+    assert.equal(createdDoneWithFlag.task.needsHuman, false);
+
+    // Regression: formatBoardMarkdownBrief uses options.allTasks so filtered subsets do not falsely report [deps ready]
+    const upstream = await store.createTask(ROOM_ID, {
+      title: "Upstream open task",
+      status: "in_progress",
+    });
+    const downstream = await store.createTask(ROOM_ID, {
+      title: "Downstream waiting task",
+      status: "todo",
+      blockedBy: [`#${upstream.task.shortId}`],
+    });
+    const fullBoard = await store.getBoard(ROOM_ID);
+    const todoOnlyBoard = {
+      ...fullBoard,
+      tasks: fullBoard.tasks.filter((t) => t.id === downstream.task.id),
+    };
+    const filteredBrief = formatBoardMarkdownBrief(todoOnlyBoard, null, {
+      allTasks: fullBoard.tasks,
+    });
+    assert.match(filteredBrief, new RegExp(`\\[waits #${upstream.task.shortId}\\]`));
+    assert.doesNotMatch(filteredBrief, /\[deps ready\]/);
   } finally {
     await rm(extDataDir, { recursive: true, force: true });
   }

@@ -739,7 +739,7 @@ export class McpTaskServer {
       const filteredBoard = { ...board, tasks };
       const leader = room ? getRoomLeader(room) : null;
       return {
-        text: formatBoardMarkdownBrief(filteredBoard, room),
+        text: formatBoardMarkdownBrief(filteredBoard, room, { allTasks: board.tasks }),
         structured: {
           scopeId,
           matchedBy,
@@ -880,6 +880,8 @@ export class McpTaskServer {
         patch.actor = resolveActorDisplay(patch.actor, room);
       } else if (callerMember) {
         patch.actor = formatMemberLabel(callerMember);
+      } else {
+        patch.actor = "agent";
       }
       const { board, task, changed, newlyUnblocked } = await this.#store.updateTask(
         scopeId,
