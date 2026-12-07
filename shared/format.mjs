@@ -1,5 +1,27 @@
 import { isChineseLocale } from "./i18n.mjs";
 
+const ROLE_ACCENT_PALETTE = {
+  stone: "#78716c",
+  rose: "#e11d48",
+  mist: "#64748b",
+  sage: "#10b981",
+  amber: "#d97706",
+  aqua: "#0ea5e9",
+};
+
+export function resolveMemberAccentColor(accentColor, fallbackSeed = "") {
+  if (accentColor && ROLE_ACCENT_PALETTE[accentColor]) {
+    return ROLE_ACCENT_PALETTE[accentColor];
+  }
+  const palette = ["#3b82f6", "#10b981", "#f59e0b", "#8b5cf6", "#ec4899", "#06b6d4"];
+  let hash = 0;
+  const text = String(fallbackSeed || "");
+  for (let i = 0; i < text.length; i += 1) {
+    hash = (hash * 31 + text.charCodeAt(i)) >>> 0;
+  }
+  return palette[hash % palette.length];
+}
+
 export function escapeHtml(input) {
   return String(input ?? "")
     .replace(/&/gu, "&amp;")
@@ -50,11 +72,8 @@ export async function copyToClipboard(text) {
 
 function renderInlineMarkdown(escapedLine) {
   let out = escapedLine;
-  // Inline code
   out = out.replace(/`([^`]+)`/gu, "<code>$1</code>");
-  // Bold
   out = out.replace(/\*\*([^*]+)\*\*/gu, "<strong>$1</strong>");
-  // Safe http(s) links: [label](https://...)
   out = out.replace(
     /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/gu,
     '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>',
@@ -167,29 +186,78 @@ export function buildMcpSnippets({ url, sseUrl, stdioBridgePath, hasToken }) {
   };
 }
 
-export function buildGroupMemoryProtocol({ roomId, roomTitle, locale }) {
-  const idHint = roomId || "<roomId>";
-  const titlePart = roomTitle ? `（${roomTitle}）` : "";
+export function buildGroupMemoryProtocol({ room = null, roomId, roomTitle, locale }) {
+  const idHint = room?.roomId || roomId || "<roomId>";
+  const title = room?.title || roomTitle || "";
+  const titlePart = title ? (isChineseLocale(locale) ? `（${title}）` : ` (${title})`) : "";
+  const leaderName = room?.leaderDisplayName || null;
+
   if (isChineseLocale(locale)) {
-    return [
+    const lines = [
       `## 群任务协同规范${titlePart}`,
-      `- 本群启用 \`group-task-board\` MCP 工具协同（\`roomId\`: \`${idHint}\`）。`,
-      `- 认领任务、切换进展、发现阻塞/需人类拍板或产出文件时，优先调用 \`group_task_list\` / \`group_task_create\` / \`group_task_update\` 同步状态，不要把长进度刷屏在群消息中。`,
-      `- 需要人类决策或验收时将 \`needsHuman\` 设为 \`true\`，并把关键交付文件路径写入 \`addArtifacts\`，方便人类在右侧任务看板一屏审阅。`,
-    ].join("\n");
+      `- 本群已启用 \`group-task-board\` 本地 MCP 任务看板（\`roomId\`: \`${idHint}\`）。`,
+      `- 开始行动前优先调用 \`group_room_context\` / \`group_task_list\` 确认任务分工与队友忙闲态；更新进展、优先级、前置依赖（\`blockedBy\`）、阻塞卡点与交付产物路径（\`addArtifacts\`）请写入看板，避免在群消息刷屏。`,
+      `- 在状态汇报或引用看板时**禁止**在队友名字前加 \`@\`，仅在需要下一步行动时才 \`@Name\`；若只需更新看板而无需发言，直接输出 \`[[NO_REPLY]]\`。`,
+      `- 需要人类拍板或验收时设置 \`needsHuman: true\`。`,
+    ];
+    if (leaderName) {
+      lines.push(
+        `- 当前为 **领队模式**（领队：${leaderName}）：由领队统一拆解与 \`@\` 调度成员，其余成员完成后更新看板并仅向领队 ${leaderName} 汇报，勿私自 \`@\` 其他队友。`,
+      );
+    }
+    return lines.join("\n");
   }
-  return [
-    `## Group Task Board Protocol${roomTitle ? ` (${roomTitle})` : ""}`,
-    `- This room uses the \`group-task-board\` MCP server (\`roomId\`: \`${idHint}\`).`,
-    `- Call \`group_task_list\` before claiming work, and update ownership, progress notes, blockers, and deliverable paths via \`group_task_create\` / \`group_task_update\` instead of spamming long status logs in chat.`,
-    `- Set \`needsHuman: true\` whenever human approval or input is required, and attach deliverable paths via \`addArtifacts\`.`,
-  ].join("\n");
+
+  const lines = [
+    `## Group Task Board Protocol${titlePart}`,
+    `- This room uses the local \`group-task-board\` MCP server (\`roomId\`: \`${idHint}\`).`,
+    `- Call \`group_room_context\` / \`group_task_list\` before claiming work; keep ownership, priority, \`blockedBy\` dependencies, blockers, and deliverable paths (\`addArtifacts\`) on the board instead of posting long logs in chat.`,
+    `- Omit leading \`@\` before teammate names in status summaries or board quotes; write \`@Name\` only when waking the next actor, and output \`[[NO_REPLY]]\` when a board update needs no chat reply.`,
+    `- Set \`needsHuman: true\` whenever human approval or decision is needed.`,
+  ];
+  if (leaderName) {
+    lines.push(
+      `- **Leader Mode** is active (Leader: ${leaderName}): the leader breaks down and assigns work; non-leader members update the board and only @mention ${leaderName} for handoff.`,
+    );
+  }
+  return lines.join("\n");
 }
 
-export function buildFollowUpPrompt({ task, locale }) {
-  const target = task.assignee ? `${task.assignee} ` : "";
-  if (isChineseLocale(locale)) {
-    return `${target}请跟进任务 #${task.shortId}「${task.title}」，完成后同步更新任务看板状态。`;
+/**
+ * Build a paste-ready follow-up prompt using CH Web Group Chat's name-first `@displayName` format
+ * (falling back to the room's Leader if the task is unassigned in Leader Mode).
+ */
+export function buildFollowUpPrompt({ task, room = null, targetMember = null, locale }) {
+  const leaderName = room?.leaderDisplayName || null;
+  let targetLabel = "";
+  if (targetMember?.displayName) {
+    targetLabel = targetMember.displayName;
+  } else if (room && task.assigneeMemberId) {
+    const found = (room.members ?? []).find((m) => m.memberId === task.assigneeMemberId);
+    if (found?.displayName) targetLabel = found.displayName;
   }
-  return `${target}Please follow up on task #${task.shortId} "${task.title}" and update the task board when done.`;
+  if (!targetLabel && task.assignee) {
+    targetLabel = String(task.assignee).replace(/^@+/u, "").trim();
+  }
+  if (!targetLabel && leaderName) {
+    targetLabel = leaderName;
+  }
+
+  const prefix = targetLabel ? `@${targetLabel} ` : "";
+  if (isChineseLocale(locale)) {
+    const tail =
+      leaderName && targetLabel && targetLabel !== leaderName
+        ? `完成后请更新任务看板并向领队 ${leaderName} 汇报。`
+        : leaderName && targetLabel === leaderName
+          ? "请统筹拆解/推进，并在任务看板同步最新状态。"
+          : "完成后同步更新任务看板状态。";
+    return `${prefix}请跟进任务 #${task.shortId}「${task.title}」，${tail}`;
+  }
+  const tail =
+    leaderName && targetLabel && targetLabel !== leaderName
+      ? `update the task board, and report back to leader ${leaderName} when done.`
+      : leaderName && targetLabel === leaderName
+        ? "please coordinate/dispatch as room leader and update the task board."
+        : "and update the task board when done.";
+  return `${prefix}Please follow up on task #${task.shortId} "${task.title}", ${tail}`;
 }

@@ -1,13 +1,16 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readdir, readFile, rename, rm } from "node:fs/promises";
 import path from "node:path";
+import { formatMemberLabel, getRoomLeader, resolveMemberRef } from "./rooms.mjs";
 
 export const TASK_STATUSES = ["todo", "in_progress", "blocked", "done", "cancelled"];
+export const TASK_PRIORITIES = ["high", "normal", "low"];
 export const MAX_TASKS_PER_BOARD = 200;
 export const MAX_TITLE_LENGTH = 200;
 export const MAX_NOTE_LENGTH = 500;
 export const MAX_DETAIL_LENGTH = 8_000;
 export const MAX_ARTIFACTS = 12;
+export const MAX_BLOCKED_BY = 10;
 export const MAX_ARTIFACT_PATH_LENGTH = 4_096;
 export const MAX_ARTIFACT_LABEL_LENGTH = 120;
 
@@ -33,6 +36,12 @@ export function toJsonSafe(value) {
     return out;
   }
   return String(value);
+}
+
+/** Strip leading `@` prefixes from display names so briefs/reports never trigger accidental mentions. */
+export function stripLeadingAt(label) {
+  if (typeof label !== "string") return "";
+  return label.trim().replace(/^@+/u, "").trim();
 }
 
 export function inferArtifactKind(rawPath) {
@@ -103,6 +112,42 @@ export function normalizeArtifactsList(list) {
   return out;
 }
 
+export function normalizeBlockedByList(list, selfShortId = null) {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const raw of list) {
+    let num = null;
+    if (typeof raw === "number" && Number.isInteger(raw) && raw > 0) {
+      num = raw;
+    } else if (typeof raw === "string") {
+      const match = /^#?(\d+)$/u.exec(raw.trim());
+      if (match) {
+        const parsed = Number.parseInt(match[1], 10);
+        if (Number.isInteger(parsed) && parsed > 0) num = parsed;
+      }
+    }
+    if (num === null || num === selfShortId || seen.has(num)) continue;
+    seen.add(num);
+    out.push(num);
+    if (out.length >= MAX_BLOCKED_BY) break;
+  }
+  out.sort((a, b) => a - b);
+  return out;
+}
+
+function normalizePriority(raw, fallback = "normal") {
+  if (raw === undefined || raw === null || raw === "") return fallback;
+  if (typeof raw !== "string") {
+    throw new Error(`Invalid priority "${String(raw)}". Expected one of: ${TASK_PRIORITIES.join(", ")}`);
+  }
+  const lower = raw.trim().toLowerCase();
+  if (!TASK_PRIORITIES.includes(lower)) {
+    throw new Error(`Invalid priority "${String(raw)}". Expected one of: ${TASK_PRIORITIES.join(", ")}`);
+  }
+  return lower;
+}
+
 function validateScopeId(scopeId) {
   if (typeof scopeId !== "string") throw new Error("scopeId must be a non-empty string");
   const trimmed = scopeId.trim();
@@ -113,7 +158,6 @@ function validateScopeId(scopeId) {
 }
 
 function scopeFileName(scopeId) {
-  // Deterministic safe filename avoiding path traversal or filesystem-reserved characters.
   if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(scopeId)) {
     return `${scopeId.toLowerCase()}.json`;
   }
@@ -162,23 +206,29 @@ function sanitizeStoredTask(raw) {
   const title = typeof raw.title === "string" ? raw.title.trim().slice(0, MAX_TITLE_LENGTH) : "";
   if (!title) return null;
   const status = TASK_STATUSES.includes(raw.status) ? raw.status : "todo";
+  const priority = TASK_PRIORITIES.includes(raw.priority) ? raw.priority : "normal";
   const createdAt =
     typeof raw.createdAt === "string" && raw.createdAt ? raw.createdAt : new Date().toISOString();
   const updatedAt = typeof raw.updatedAt === "string" && raw.updatedAt ? raw.updatedAt : createdAt;
+  const createdBy =
+    typeof raw.createdBy === "string" && raw.createdBy.trim() ? raw.createdBy.trim() : "human";
   return {
     id,
     shortId,
     title,
     status,
+    priority,
+    blockedBy: normalizeBlockedByList(raw.blockedBy, shortId),
     assignee: typeof raw.assignee === "string" && raw.assignee.trim() ? raw.assignee.trim() : null,
     assigneeMemberId:
       typeof raw.assigneeMemberId === "string" && raw.assigneeMemberId.trim()
         ? raw.assigneeMemberId.trim()
         : null,
-    createdBy:
-      typeof raw.createdBy === "string" && raw.createdBy.trim() ? raw.createdBy.trim() : "human",
+    createdBy,
     assignedBy:
       typeof raw.assignedBy === "string" && raw.assignedBy.trim() ? raw.assignedBy.trim() : null,
+    updatedBy:
+      typeof raw.updatedBy === "string" && raw.updatedBy.trim() ? raw.updatedBy.trim() : createdBy,
     needsHuman: raw.needsHuman === true,
     progressNote:
       typeof raw.progressNote === "string" && raw.progressNote.trim()
@@ -224,6 +274,72 @@ function resolveTaskIndex(tasks, selector) {
   return -1;
 }
 
+/** Resolve live member display info for a task (tracks displayName renames & strips `@`). */
+export function resolveTaskAssigneeDisplay(task, room = null) {
+  let member = null;
+  if (room) {
+    if (task.assigneeMemberId) {
+      member = room.members.find((m) => m.memberId === task.assigneeMemberId) ?? null;
+    }
+    if (!member && task.assignee) {
+      member = resolveMemberRef(room, task.assignee);
+    }
+  }
+  const name = member
+    ? formatMemberLabel(member)
+    : task.assignee
+      ? stripLeadingAt(task.assignee)
+      : null;
+  return { name, member };
+}
+
+/** Resolve plain display name for any actor string (never emits `@`). */
+export function resolveActorDisplay(actor, room = null) {
+  if (!actor || typeof actor !== "string") return "";
+  if (room) {
+    const member = resolveMemberRef(room, actor);
+    if (member) return formatMemberLabel(member) ?? stripLeadingAt(actor);
+  }
+  return stripLeadingAt(actor);
+}
+
+/** Compute dependency readiness for a task relative to all tasks on the board. */
+export function computeTaskDependencyState(task, tasksByShortId) {
+  const deps = Array.isArray(task.blockedBy) ? task.blockedBy : [];
+  if (deps.length === 0) return { hasDeps: false, pendingDeps: [], resolvedDeps: [], ready: true };
+  const pendingDeps = [];
+  const resolvedDeps = [];
+  for (const depId of deps) {
+    const depTask = tasksByShortId.get(depId);
+    if (!depTask || depTask.status === "done" || depTask.status === "cancelled") {
+      resolvedDeps.push(depId);
+    } else {
+      pendingDeps.push(depId);
+    }
+  }
+  return {
+    hasDeps: true,
+    pendingDeps,
+    resolvedDeps,
+    ready: pendingDeps.length === 0,
+  };
+}
+
+/** Find open downstream tasks whose dependencies just became fully satisfied when `completedShortId` finished. */
+export function findNewlyUnblockedTasks(tasks, completedShortId) {
+  const byShortId = new Map(tasks.map((t) => [t.shortId, t]));
+  const unblocked = [];
+  for (const task of tasks) {
+    if (task.status === "done" || task.status === "cancelled") continue;
+    if (!Array.isArray(task.blockedBy) || !task.blockedBy.includes(completedShortId)) continue;
+    const depState = computeTaskDependencyState(task, byShortId);
+    if (depState.ready) {
+      unblocked.push(task);
+    }
+  }
+  return unblocked;
+}
+
 export function summarizeBoardCounts(tasks) {
   let todo = 0;
   let inProgress = 0;
@@ -231,15 +347,16 @@ export function summarizeBoardCounts(tasks) {
   let done = 0;
   let cancelled = 0;
   let needsHuman = 0;
+  let highPriorityOpen = 0;
   for (const task of tasks) {
     if (task.status === "todo") todo++;
     else if (task.status === "in_progress") inProgress++;
     else if (task.status === "blocked") blocked++;
     else if (task.status === "done") done++;
     else if (task.status === "cancelled") cancelled++;
-    if (task.needsHuman && task.status !== "done" && task.status !== "cancelled") {
-      needsHuman++;
-    }
+    const isOpen = task.status !== "done" && task.status !== "cancelled";
+    if (isOpen && task.needsHuman) needsHuman++;
+    if (isOpen && task.priority === "high") highPriorityOpen++;
   }
   return {
     total: tasks.length,
@@ -250,36 +367,80 @@ export function summarizeBoardCounts(tasks) {
     done,
     cancelled,
     needsHuman,
+    highPriorityOpen,
   };
 }
 
-export function formatBoardMarkdownBrief(board, room = null) {
+/**
+ * Format a compact, `@`-free Markdown status brief suitable for CodexHost Group Chat
+ * (never emits leading `@` before member names so pasting into group chat cannot trigger
+ * accidental teammate wakeups).
+ */
+export function formatBoardMarkdownBrief(board, room = null, options = {}) {
+  const compact = options.compact === true;
   const counts = summarizeBoardCounts(board.tasks);
+  const byShortId = new Map(board.tasks.map((t) => [t.shortId, t]));
+  const leader = room ? getRoomLeader(room) : null;
   const title = room ? `${room.title} (${room.roomId})` : board.scopeId;
-  const header = `### Task Board: ${title} · v${board.boardVersion} (${counts.inProgress} in_progress, ${counts.blocked} blocked, ${counts.todo} todo, ${counts.done} done${counts.needsHuman > 0 ? `, ${counts.needsHuman} needs_human` : ""})`;
+
+  const modeTags = [];
+  if (leader) {
+    modeTags.push(`Leader: ${formatMemberLabel(leader)}${leader.status === "muted" ? " [muted]" : ""}`);
+  }
+  if (room?.relayPaused) {
+    modeTags.push("RELAY PAUSED");
+  }
+  const modeSegment = modeTags.length > 0 ? ` [${modeTags.join(" · ")}]` : "";
+  const header = `### Task Board: ${title}${modeSegment} · v${board.boardVersion} (${counts.inProgress} in_progress, ${counts.blocked} blocked, ${counts.todo} todo, ${counts.done} done${counts.needsHuman > 0 ? `, ${counts.needsHuman} needs_human` : ""})`;
   if (board.tasks.length === 0) {
     return `${header}\n_(No tasks yet)_`;
   }
 
   const formatLine = (task) => {
     const parts = [`- **#${task.shortId}** [${task.status}]`];
+    if (task.priority === "high" && task.status !== "done" && task.status !== "cancelled") {
+      parts.push("`HIGH`");
+    }
     if (task.needsHuman && task.status !== "done" && task.status !== "cancelled") {
       parts.push("`NEEDS_HUMAN`");
     }
     parts.push(task.title);
-    if (task.assignee) {
+
+    const { name: assigneeName, member } = resolveTaskAssigneeDisplay(task, room);
+    if (assigneeName) {
+      const assignerName = task.assignedBy ? resolveActorDisplay(task.assignedBy, room) : "";
       const handoff =
-        task.assignedBy && task.assignedBy !== task.assignee
-          ? `${task.assignedBy} -> ${task.assignee}`
-          : task.assignee;
-      parts.push(`(${handoff})`);
+        assignerName && assignerName.toLowerCase() !== assigneeName.toLowerCase()
+          ? `${assignerName} -> ${assigneeName}`
+          : assigneeName;
+      const memberFlags = [];
+      if (member?.isLeader) memberFlags.push("leader");
+      if (member?.status === "muted") memberFlags.push("muted");
+      else if (member?.status === "removed") memberFlags.push("removed");
+      if (member?.runtimeState === "running") memberFlags.push("working");
+      else if (member?.runtimeState === "waiting") memberFlags.push("waiting_human");
+      parts.push(`(${handoff}${memberFlags.length > 0 ? `, ${memberFlags.join("/")}` : ""})`);
     }
-    if (task.progressNote) parts.push(`— ${task.progressNote}`);
+
+    const depState = computeTaskDependencyState(task, byShortId);
+    if (depState.hasDeps && task.status !== "done" && task.status !== "cancelled") {
+      if (depState.pendingDeps.length > 0) {
+        parts.push(`[waits ${depState.pendingDeps.map((n) => `#${n}`).join(",")}]`);
+      } else {
+        parts.push("[deps ready]");
+      }
+    }
+
+    if (!compact && task.progressNote) {
+      parts.push(`— ${task.progressNote}`);
+    }
     if (task.sourceMessageSeq) parts.push(`[msg #${task.sourceMessageSeq}]`);
-    const meta = [];
-    if (task.detail) meta.push("detail");
-    if (task.artifacts.length > 0) meta.push(`artifacts:${task.artifacts.length}`);
-    if (meta.length > 0) parts.push(`(${meta.join(", ")})`);
+    if (!compact) {
+      const meta = [];
+      if (task.detail) meta.push("detail");
+      if (task.artifacts.length > 0) meta.push(`artifacts:${task.artifacts.length}`);
+      if (meta.length > 0) parts.push(`(${meta.join(", ")})`);
+    }
     return parts.join(" ");
   };
 
@@ -287,23 +448,26 @@ export function formatBoardMarkdownBrief(board, room = null) {
   const active = board.tasks.filter(
     (t) => t.status === "blocked" || t.status === "in_progress" || t.status === "todo",
   );
-  // Put needsHuman and blocked first, then in_progress, then todo
   const rank = (t) => {
     if (t.needsHuman) return 0;
     if (t.status === "blocked") return 1;
-    if (t.status === "in_progress") return 2;
-    return 3;
+    if (t.status === "in_progress" && t.priority === "high") return 2;
+    if (t.status === "in_progress") return 3;
+    if (t.priority === "high") return 4;
+    if (t.priority === "low") return 6;
+    return 5;
   };
   active.sort((a, b) => rank(a) - rank(b) || a.shortId - b.shortId);
   if (active.length > 0) {
     sections.push("", "**Active / Open**", ...active.map(formatLine));
   }
+  const recentLimit = compact ? 3 : 5;
   const recentDone = board.tasks
     .filter((t) => t.status === "done" || t.status === "cancelled")
     .sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0))
-    .slice(0, 5);
+    .slice(0, recentLimit);
   if (recentDone.length > 0) {
-    sections.push("", "**Recent Completed (latest 5)**", ...recentDone.map(formatLine));
+    sections.push("", `**Recent Completed (latest ${recentLimit})**`, ...recentDone.map(formatLine));
   }
   return sections.join("\n");
 }
@@ -429,7 +593,7 @@ export class TaskBoardStore {
     const board = await this.getBoard(rawScopeId);
     const idx = resolveTaskIndex(board.tasks, selector);
     if (idx === -1) return null;
-    return { boardVersion: board.boardVersion, task: board.tasks[idx] };
+    return { boardVersion: board.boardVersion, board, task: board.tasks[idx] };
   }
 
   async createTask(rawScopeId, input) {
@@ -441,6 +605,7 @@ export class TaskBoardStore {
       throw new Error(`Task title must be at most ${MAX_TITLE_LENGTH} characters`);
     }
     const status = normalizeStatus(input.status, "todo");
+    const priority = normalizePriority(input.priority, "normal");
     const progressNote =
       typeof input.progressNote === "string" && input.progressNote.trim()
         ? input.progressNote.trim().slice(0, MAX_NOTE_LENGTH)
@@ -451,13 +616,17 @@ export class TaskBoardStore {
         : null;
     const artifacts = normalizeArtifactsList(input.artifacts);
     const assignee =
-      typeof input.assignee === "string" && input.assignee.trim() ? input.assignee.trim() : null;
+      typeof input.assignee === "string" && stripLeadingAt(input.assignee)
+        ? stripLeadingAt(input.assignee)
+        : null;
     const assigneeMemberId =
       typeof input.assigneeMemberId === "string" && input.assigneeMemberId.trim()
         ? input.assigneeMemberId.trim()
         : null;
     const actor =
-      typeof input.actor === "string" && input.actor.trim() ? input.actor.trim() : "human";
+      typeof input.actor === "string" && stripLeadingAt(input.actor)
+        ? stripLeadingAt(input.actor)
+        : "human";
     const sourceMessageSeq =
       Number.isInteger(input.sourceMessageSeq) && input.sourceMessageSeq > 0
         ? input.sourceMessageSeq
@@ -469,15 +638,20 @@ export class TaskBoardStore {
         throw new Error(`Board reached the ${MAX_TASKS_PER_BOARD}-task limit`);
       }
       const now = new Date().toISOString();
+      const shortId = board.nextShortId;
+      const blockedBy = normalizeBlockedByList(input.blockedBy, shortId);
       const task = {
         id: randomUUID(),
-        shortId: board.nextShortId,
+        shortId,
         title,
         status,
+        priority,
+        blockedBy,
         assignee,
         assigneeMemberId,
         createdBy: actor,
         assignedBy: assignee ? actor : null,
+        updatedBy: actor,
         needsHuman: input.needsHuman === true,
         progressNote,
         detail,
@@ -505,10 +679,17 @@ export class TaskBoardStore {
       const idx = resolveTaskIndex(board.tasks, selector);
       if (idx === -1) throw new Error(`Task not found: ${String(selector)}`);
       const current = board.tasks[idx];
-      const next = { ...current, artifacts: [...current.artifacts] };
+      const next = {
+        ...current,
+        artifacts: [...current.artifacts],
+        blockedBy: [...(current.blockedBy ?? [])],
+      };
       const actor =
-        typeof patch.actor === "string" && patch.actor.trim() ? patch.actor.trim() : "human";
+        typeof patch.actor === "string" && stripLeadingAt(patch.actor)
+          ? stripLeadingAt(patch.actor)
+          : "human";
       let changed = false;
+      const wasDone = current.status === "done";
 
       if (patch.title !== undefined) {
         const title = typeof patch.title === "string" ? patch.title.trim() : "";
@@ -534,13 +715,34 @@ export class TaskBoardStore {
         }
       }
 
+      if (patch.priority !== undefined) {
+        const priority = normalizePriority(patch.priority, next.priority);
+        if (priority !== next.priority) {
+          next.priority = priority;
+          changed = true;
+        }
+      }
+
+      if (patch.blockedBy !== undefined) {
+        const nextBlockedBy =
+          patch.blockedBy === null ? [] : normalizeBlockedByList(patch.blockedBy, next.shortId);
+        const same =
+          nextBlockedBy.length === next.blockedBy.length &&
+          nextBlockedBy.every((val, i) => val === next.blockedBy[i]);
+        if (!same) {
+          next.blockedBy = nextBlockedBy;
+          changed = true;
+        }
+      }
+
       if (patch.assignee !== undefined) {
         const rawAssignee =
           patch.assignee === null ||
           (typeof patch.assignee === "string" &&
-            (patch.assignee.trim() === "" || patch.assignee.trim().toLowerCase() === "none"))
+            (stripLeadingAt(patch.assignee) === "" ||
+              stripLeadingAt(patch.assignee).toLowerCase() === "none"))
             ? null
-            : String(patch.assignee).trim();
+            : stripLeadingAt(String(patch.assignee));
         const rawMemberId =
           rawAssignee === null
             ? null
@@ -622,15 +824,20 @@ export class TaskBoardStore {
       }
 
       if (!changed) {
-        return { board, task: current, changed: false };
+        return { board, task: current, changed: false, newlyUnblocked: [] };
       }
       const now = new Date().toISOString();
       next.updatedAt = now;
+      next.updatedBy = actor;
       board.tasks[idx] = next;
       board.boardVersion += 1;
       board.updatedAt = now;
       await atomicWriteJson(this.#filePath(scopeId), board);
-      return { board, task: next, changed: true };
+      const newlyUnblocked =
+        !wasDone && next.status === "done"
+          ? findNewlyUnblockedTasks(board.tasks, next.shortId)
+          : [];
+      return { board, task: next, changed: true, newlyUnblocked };
     });
   }
 
@@ -646,6 +853,32 @@ export class TaskBoardStore {
       board.updatedAt = now;
       await atomicWriteJson(this.#filePath(scopeId), board);
       return { board, deleted: removed };
+    });
+  }
+
+  /** Remove all done/cancelled tasks while keeping `nextShortId` monotonic. */
+  async clearCompleted(rawScopeId) {
+    const scopeId = validateScopeId(rawScopeId);
+    return this.#withLock(scopeId, async () => {
+      const board = await this.#readUnlocked(scopeId);
+      const kept = [];
+      let removedCount = 0;
+      for (const task of board.tasks) {
+        if (task.status === "done" || task.status === "cancelled") {
+          removedCount += 1;
+        } else {
+          kept.push(task);
+        }
+      }
+      if (removedCount === 0) {
+        return { board, removedCount: 0 };
+      }
+      const now = new Date().toISOString();
+      board.tasks = kept;
+      board.boardVersion += 1;
+      board.updatedAt = now;
+      await atomicWriteJson(this.#filePath(scopeId), board);
+      return { board, removedCount };
     });
   }
 }

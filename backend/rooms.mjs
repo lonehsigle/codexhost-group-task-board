@@ -1,7 +1,14 @@
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+export const GROUP_MEMORY_DEFAULT_MAX_BYTES = 4_096;
+export const GROUP_MEMORY_PROTOCOL_START = "<!-- group-task-board:start -->";
+export const GROUP_MEMORY_PROTOCOL_END = "<!-- group-task-board:end -->";
+
+const GROUP_MEMBER_MENTION_LINK_RE =
+  /\[@([^\]\n]+)\]\(group-member:\/\/([A-Za-z0-9._:%-]+)\)/gu;
+const ROLE_ACCENT_COLORS = new Set(["stone", "rose", "mist", "sage", "amber", "aqua"]);
 
 /**
  * Derive shared Host data directory from extension dataDir:
@@ -11,7 +18,83 @@ export function resolveHostDataDir(extensionDataDir) {
   return path.resolve(extensionDataDir, "..", "..");
 }
 
-function normalizeMember(raw) {
+/** Normalize a thread reference, stripping optional `codex://threads/` prefix. */
+export function normalizeThreadId(raw) {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  return trimmed.startsWith("codex://threads/") ? trimmed.slice("codex://threads/".length) : trimmed;
+}
+
+/**
+ * Replace internal `[@displayName](group-member://<target>)` links with readable `@displayName`
+ * for previews and excerpts (mirrors CodexHost `stripGroupMentionLinks`).
+ */
+export function stripGroupMentionLinks(text) {
+  if (typeof text !== "string" || !text) return "";
+  return text.replace(GROUP_MEMBER_MENTION_LINK_RE, (full, label, rawTarget) => {
+    const cleanLabel = String(label ?? "").trim();
+    if (!cleanLabel) return full;
+    try {
+      const decoded = decodeURIComponent(String(rawTarget ?? "")).trim();
+      return decoded ? `@${cleanLabel}` : full;
+    } catch {
+      return full;
+    }
+  });
+}
+
+function sanitizeMentionLabel(label) {
+  const cleaned = String(label ?? "")
+    .trim()
+    .replace(/^@+/u, "")
+    .replace(/[[\]()\n\r]+/gu, " ")
+    .replace(/\s+/gu, " ")
+    .trim();
+  return cleaned.length > 0 ? cleaned : "member";
+}
+
+/**
+ * Format a canonical CodexHost group mention link `[@displayName](group-member://<memberId>)`.
+ * Used when posting directly to CodexHost Group Chat so mentions render as native chips
+ * and wake the exact member even when display names contain spaces, CJK, or punctuation.
+ */
+export function formatMemberMentionLink(member) {
+  if (!member || !member.memberId) return null;
+  const label = sanitizeMentionLabel(member.displayName || member.handle);
+  const target = encodeURIComponent(member.memberId).replace(/%3A/giu, ":");
+  return `[@${label}](group-member://${target})`;
+}
+
+/**
+ * Format a plain display label WITHOUT leading `@`.
+ * CodexHost Group Chat rules explicitly forbid leading `@` when reporting status, quoting,
+ * or referencing teammates without intending to wake them; keeping labels `@`-free prevents
+ * accidental group-wide mention storms if an Agent pastes a board brief into chat.
+ */
+export function formatMemberLabel(member) {
+  if (!member) return null;
+  const name = typeof member.displayName === "string" ? member.displayName.trim() : "";
+  if (name) return name;
+  const handle = typeof member.handle === "string" ? member.handle.trim() : "";
+  return handle || null;
+}
+
+/**
+ * Format a plain-text `@displayName` mention for pasting into CH Web's Group Composer
+ * (which serializes `@displayName` into `group-member://` on send).
+ */
+export function formatMemberMentionText(member) {
+  const label = formatMemberLabel(member);
+  return label ? `@${label}` : null;
+}
+
+/** Backward-compatible alias returning plain display label without `@` prefix. */
+export function formatMemberTag(member) {
+  return formatMemberLabel(member);
+}
+
+function normalizeMember(raw, roomLastSeq, leaderMemberId) {
   if (!raw || typeof raw !== "object") return null;
   const memberId = typeof raw.memberId === "string" ? raw.memberId.trim() : "";
   const handle = typeof raw.handle === "string" ? raw.handle.trim() : "";
@@ -23,15 +106,56 @@ function normalizeMember(raw) {
       : handle;
   const status =
     raw.status === "muted" || raw.status === "removed" ? raw.status : "active";
+  const roleSnapshot =
+    raw.roleSnapshot && typeof raw.roleSnapshot === "object" ? raw.roleSnapshot : null;
+  const roleSlug =
+    typeof raw.roleSlug === "string" && raw.roleSlug.trim()
+      ? raw.roleSlug.trim()
+      : typeof roleSnapshot?.slug === "string" && roleSnapshot.slug.trim()
+        ? roleSnapshot.slug.trim()
+        : null;
+  const roleName =
+    typeof roleSnapshot?.name === "string" && roleSnapshot.name.trim()
+      ? roleSnapshot.name.trim()
+      : typeof raw.roleName === "string" && raw.roleName.trim()
+        ? raw.roleName.trim()
+        : null;
+  const accentColor =
+    typeof roleSnapshot?.accentColor === "string" && ROLE_ACCENT_COLORS.has(roleSnapshot.accentColor)
+      ? roleSnapshot.accentColor
+      : null;
+  const avatar =
+    typeof roleSnapshot?.avatar === "string" && roleSnapshot.avatar.trim()
+      ? roleSnapshot.avatar.trim()
+      : null;
+  const note =
+    typeof raw.note === "string" && raw.note.trim() ? raw.note.trim() : null;
+  const joinedAtSeq =
+    Number.isInteger(raw.joinedAtSeq) && raw.joinedAtSeq >= 0 ? raw.joinedAtSeq : 0;
+  const lastDeliveredSeq =
+    Number.isInteger(raw.lastDeliveredSeq) && raw.lastDeliveredSeq >= 0
+      ? raw.lastDeliveredSeq
+      : 0;
+  const unreadCount =
+    status === "removed" ? 0 : Math.max(0, (roomLastSeq || 0) - lastDeliveredSeq);
+
   return {
     memberId,
     handle,
     displayName,
     threadId,
-    harnessId: typeof raw.harnessId === "string" ? raw.harnessId : null,
+    harnessId: typeof raw.harnessId === "string" && raw.harnessId.trim() ? raw.harnessId.trim() : null,
     status,
-    roleSlug: typeof raw.roleSlug === "string" ? raw.roleSlug : null,
-    roleName: typeof raw.roleName === "string" ? raw.roleName : null,
+    note,
+    roleSlug,
+    roleName,
+    accentColor,
+    avatar,
+    isLeader: Boolean(leaderMemberId && memberId === leaderMemberId && status !== "removed"),
+    showInSidebar: typeof raw.showInSidebar === "boolean" ? raw.showInSidebar : null,
+    joinedAtSeq,
+    lastDeliveredSeq,
+    unreadCount,
   };
 }
 
@@ -41,34 +165,98 @@ function normalizeRoom(raw, expectedId) {
   if (!roomId || (expectedId && roomId !== expectedId)) return null;
   const title =
     typeof raw.title === "string" && raw.title.trim() ? raw.title.trim() : roomId.slice(0, 8);
+  const lastSeq = Number.isInteger(raw.lastSeq) && raw.lastSeq >= 0 ? raw.lastSeq : 0;
+  const leaderMemberId =
+    typeof raw.leaderMemberId === "string" && raw.leaderMemberId.trim()
+      ? raw.leaderMemberId.trim()
+      : null;
   const members = Array.isArray(raw.members)
-    ? raw.members.map(normalizeMember).filter((item) => item !== null)
+    ? raw.members
+        .map((item) => normalizeMember(item, lastSeq, leaderMemberId))
+        .filter((item) => item !== null)
     : [];
+  const activeLeader = leaderMemberId
+    ? members.find((m) => m.memberId === leaderMemberId && m.status !== "removed") ?? null
+    : null;
+  const effectiveLeaderMemberId = activeLeader ? activeLeader.memberId : null;
+  const unmentionedPolicy =
+    raw.unmentionedPolicy === "last_speaker" || raw.unmentionedPolicy === "all"
+      ? raw.unmentionedPolicy
+      : "none";
+  const unmentionedMemberId =
+    unmentionedPolicy === "none" &&
+    typeof raw.unmentionedMemberId === "string" &&
+    raw.unmentionedMemberId.trim()
+      ? raw.unmentionedMemberId.trim()
+      : null;
+  const rawMaxHops = Number.isInteger(raw.relayHopLimit)
+    ? raw.relayHopLimit
+    : Number.isInteger(raw.maxAgentHops)
+      ? raw.maxAgentHops
+      : 10;
+  const memoryMaxBytes =
+    Number.isInteger(raw.memoryMaxBytes) && raw.memoryMaxBytes >= 1024
+      ? raw.memoryMaxBytes
+      : GROUP_MEMORY_DEFAULT_MAX_BYTES;
+
   return {
     roomId,
     title,
-    defaultCwd: typeof raw.defaultCwd === "string" ? raw.defaultCwd : null,
+    defaultCwd: typeof raw.defaultCwd === "string" && raw.defaultCwd.trim() ? raw.defaultCwd.trim() : null,
     pinned: raw.pinned === true,
+    createdAt: typeof raw.createdAt === "string" ? raw.createdAt : "",
     updatedAt:
       typeof raw.updatedAt === "string"
         ? raw.updatedAt
         : typeof raw.createdAt === "string"
           ? raw.createdAt
           : "",
+    mode: effectiveLeaderMemberId ? "leader" : "peer",
+    leaderMemberId: effectiveLeaderMemberId,
+    leaderDisplayName: activeLeader ? activeLeader.displayName : null,
+    leaderMuted: activeLeader ? activeLeader.status === "muted" : false,
+    leaderSyncedDefaultMember: raw.leaderSyncedDefaultMember === true,
+    unmentionedPolicy,
+    unmentionedMemberId,
+    allowAgentMentions: raw.allowAgentMentions !== false,
+    maxAgentHops: Math.max(0, rawMaxHops),
+    relayPaused: raw.relayPaused === true,
+    lastSeq,
+    lastSpeakerMemberId:
+      typeof raw.lastSpeakerMemberId === "string" && raw.lastSpeakerMemberId.trim()
+        ? raw.lastSpeakerMemberId.trim()
+        : null,
+    rosterVersion: Number.isInteger(raw.rosterVersion) && raw.rosterVersion >= 0 ? raw.rosterVersion : 0,
+    memoryVersion: Number.isInteger(raw.memoryVersion) && raw.memoryVersion >= 0 ? raw.memoryVersion : 0,
+    memoryMaxBytes,
     members,
   };
 }
 
-async function resolveGroupsDirectories(hostDataDir) {
+function resolveGroupsDirectories(hostDataDir) {
   return [
     path.join(hostDataDir, "mapping-store", "groups"),
     path.join(hostDataDir, "groups"),
   ];
 }
 
+async function findExistingGroupFile(hostDataDir, fileName) {
+  const dirs = resolveGroupsDirectories(hostDataDir);
+  for (const dir of dirs) {
+    const full = path.join(dir, fileName);
+    try {
+      const text = await readFile(full, "utf8");
+      return { filePath: full, text };
+    } catch {
+      // Try next candidate directory.
+    }
+  }
+  return null;
+}
+
 /** Read-only discovery of local Group Chat rooms under `$CODEXHOST_DATA_DIR/mapping-store/groups/`. */
 export async function listGroupRooms(hostDataDir) {
-  const dirs = await resolveGroupsDirectories(hostDataDir);
+  const dirs = resolveGroupsDirectories(hostDataDir);
   const byId = new Map();
 
   for (const groupsDir of dirs) {
@@ -107,24 +295,21 @@ export async function listGroupRooms(hostDataDir) {
 }
 
 export async function getGroupRoom(hostDataDir, roomId) {
-  if (typeof roomId !== "string" || !UUID_RE.test(roomId)) return null;
-  const dirs = await resolveGroupsDirectories(hostDataDir);
-  for (const groupsDir of dirs) {
-    try {
-      const text = await readFile(path.join(groupsDir, `${roomId}.json`), "utf8");
-      const room = normalizeRoom(JSON.parse(text), roomId);
-      if (room) return room;
-    } catch {
-      // Try next directory.
-    }
+  if (typeof roomId !== "string" || !UUID_RE.test(roomId.trim())) return null;
+  const target = roomId.trim();
+  const found = await findExistingGroupFile(hostDataDir, `${target}.json`);
+  if (!found) return null;
+  try {
+    return normalizeRoom(JSON.parse(found.text), target);
+  } catch {
+    return null;
   }
-  return null;
 }
 
 /** Find the Group Chat room (and member entry) owning a given native Thread / Session ID. */
-export async function findGroupRoomByThreadId(hostDataDir, threadId) {
-  if (typeof threadId !== "string" || !threadId.trim()) return null;
-  const target = threadId.trim();
+export async function findGroupRoomByThreadId(hostDataDir, rawThreadId) {
+  const target = normalizeThreadId(rawThreadId);
+  if (!target) return null;
   const rooms = await listGroupRooms(hostDataDir);
   let fallback = null;
   for (const room of rooms) {
@@ -138,22 +323,354 @@ export async function findGroupRoomByThreadId(hostDataDir, threadId) {
   return fallback;
 }
 
-/** Resolve an agent/member reference (`memberId`, `@handle`, `handle`, or `displayName`) inside a room. */
+/** Resolve an agent/member reference (`memberId`, `@displayName`, `displayName`, `@handle`, `handle`) inside a room. */
 export function resolveMemberRef(room, ref) {
   if (!room || typeof ref !== "string") return null;
   const trimmed = ref.trim();
   if (!trimmed) return null;
-  const normalized = trimmed.replace(/^@/u, "").toLowerCase();
+  // Also support structured `[@Name](group-member://<memberId>)` input.
+  const linkMatch = /^\[@[^\]\n]+\]\(group-member:\/\/([A-Za-z0-9._:%-]+)\)$/u.exec(trimmed);
+  if (linkMatch) {
+    try {
+      const target = decodeURIComponent(linkMatch[1]).trim();
+      const byTarget =
+        room.members.find((m) => m.memberId === target && m.status !== "removed") ??
+        room.members.find((m) => m.memberId === target) ??
+        null;
+      if (byTarget) return byTarget;
+    } catch {
+      // Fall through to plain matching.
+    }
+  }
+
+  const normalized = trimmed.replace(/^@+/u, "").trim().toLowerCase();
+  if (!normalized) return null;
+  if (normalized === "leader" || normalized === "领队") {
+    const leader = getRoomLeader(room);
+    if (leader) return leader;
+  }
   const activeMembers = room.members.filter((m) => m.status !== "removed");
   return (
     activeMembers.find((m) => m.memberId === trimmed) ??
-    activeMembers.find((m) => m.handle.toLowerCase() === normalized) ??
     activeMembers.find((m) => m.displayName.toLowerCase() === normalized) ??
+    activeMembers.find((m) => m.handle.toLowerCase() === normalized) ??
     room.members.find((m) => m.memberId === trimmed) ??
+    room.members.find((m) => m.displayName.toLowerCase() === normalized) ??
+    room.members.find((m) => m.handle.toLowerCase() === normalized) ??
     null
   );
 }
 
-export function formatMemberTag(member) {
-  return member ? `@${member.handle}` : null;
+/** Return the room's active/muted leader member if Leader Mode is enabled. */
+export function getRoomLeader(room) {
+  if (!room || !room.leaderMemberId) return null;
+  return (
+    room.members.find(
+      (m) => m.memberId === room.leaderMemberId && m.status !== "removed",
+    ) ?? null
+  );
+}
+
+function normalizePathForMatch(p) {
+  if (typeof p !== "string" || !p.trim()) return "";
+  return path.resolve(p.trim()).replace(/[\\/]+$/u, "").toLowerCase();
+}
+
+function cwdMatchesRoom(room, normalizedCwd) {
+  if (!room.defaultCwd || !normalizedCwd) return false;
+  const roomCwd = normalizePathForMatch(room.defaultCwd);
+  if (!roomCwd) return false;
+  return (
+    normalizedCwd === roomCwd ||
+    normalizedCwd.startsWith(`${roomCwd}/`) ||
+    normalizedCwd.startsWith(`${roomCwd}\\`)
+  );
+}
+
+function formatAmbiguousRoomsError(hint, matches) {
+  const list = matches
+    .slice(0, 6)
+    .map((r) => `"${r.title}" (${r.roomId})`)
+    .join(", ");
+  return `Multiple Group Chat rooms match ${hint}: ${list}. Pass an explicit roomId.`;
+}
+
+/**
+ * Smart room resolver supporting CodexHost's slim `<codexhost_group room="<title>" you="<name>">`
+ * envelope (which omits `room_id` after first wake) as well as explicit `roomId`, `threadId`,
+ * `roomTitle` / `room`, `cwd`, and `actor` / `you` disambiguation.
+ */
+export async function resolveGroupRoomRef(hostDataDir, input = {}) {
+  const rawRoomId = typeof input.roomId === "string" ? input.roomId.trim() : "";
+  const rawTitle =
+    typeof input.roomTitle === "string" && input.roomTitle.trim()
+      ? input.roomTitle.trim()
+      : typeof input.room === "string" && input.room.trim()
+        ? input.room.trim()
+        : "";
+  const rawThreadId = normalizeThreadId(input.threadId);
+  const rawActor =
+    typeof input.actor === "string" && input.actor.trim()
+      ? input.actor.trim()
+      : typeof input.you === "string" && input.you.trim()
+        ? input.you.trim()
+        : "";
+  const rawCwd = typeof input.cwd === "string" ? input.cwd.trim() : "";
+
+  const finishWithRoom = (room, matchedBy, memberOverride = null) => {
+    const callerMember = memberOverride ?? (rawActor ? resolveMemberRef(room, rawActor) : null);
+    return {
+      scopeId: room.roomId,
+      room,
+      callerMember,
+      matchedBy,
+    };
+  };
+
+  // 1. Explicit UUID roomId -> direct lookup.
+  if (rawRoomId && UUID_RE.test(rawRoomId)) {
+    const room = await getGroupRoom(hostDataDir, rawRoomId);
+    if (room) return finishWithRoom(room, "roomId");
+    // Allow explicit UUID board scope even if room JSON was already deleted.
+    return { scopeId: rawRoomId, room: null, callerMember: null, matchedBy: "roomId" };
+  }
+
+  // 2. ThreadId lookup -> exact room + exact callerMember.
+  if (rawThreadId) {
+    const found = await findGroupRoomByThreadId(hostDataDir, rawThreadId);
+    if (found) {
+      return finishWithRoom(found.room, "threadId", found.member);
+    }
+    if (!rawRoomId && !rawTitle && !rawCwd) {
+      return {
+        scopeId: `session:${rawThreadId}`,
+        room: null,
+        callerMember: null,
+        matchedBy: "session",
+      };
+    }
+  }
+
+  const rooms = await listGroupRooms(hostDataDir);
+
+  // 3. If caller passed a non-UUID `roomId`, check if it matches a room title before falling back
+  //    to a custom scopeId (prevents ghost boards when Agents pass `<codexhost_group room="...">`).
+  const titleQuery = rawTitle || (rawRoomId && !rawRoomId.includes(":") ? rawRoomId : "");
+  if (titleQuery) {
+    const lower = titleQuery.toLowerCase();
+    let matches = rooms.filter((r) => r.title.toLowerCase() === lower);
+    if (matches.length === 0) {
+      matches = rooms.filter((r) => r.title.toLowerCase().includes(lower));
+    }
+    if (matches.length > 1 && rawCwd) {
+      const normCwd = normalizePathForMatch(rawCwd);
+      const byCwd = matches.filter((r) => cwdMatchesRoom(r, normCwd));
+      if (byCwd.length > 0) matches = byCwd;
+    }
+    if (matches.length > 1 && rawActor) {
+      const byMember = matches.filter((r) => resolveMemberRef(r, rawActor) !== null);
+      if (byMember.length > 0) matches = byMember;
+    }
+    if (matches.length === 1) {
+      return finishWithRoom(matches[0], rawTitle ? "roomTitle" : "roomIdAsTitle");
+    }
+    if (matches.length > 1) {
+      throw new Error(formatAmbiguousRoomsError(`title "${titleQuery}"`, matches));
+    }
+    if (rawTitle) {
+      const available =
+        rooms.length > 0
+          ? ` Available rooms: ${rooms
+              .slice(0, 8)
+              .map((r) => `"${r.title}" (${r.roomId})`)
+              .join(", ")}.`
+          : " No local Group Chat rooms found.";
+      throw new Error(`No Group Chat room found matching title "${rawTitle}".${available}`);
+    }
+  }
+
+  // Explicit custom scopeId (e.g. `session:...` or `workspace:...`)
+  if (rawRoomId) {
+    return { scopeId: rawRoomId, room: null, callerMember: null, matchedBy: "scopeId" };
+  }
+
+  // 4. Match by `cwd` (workspace path).
+  if (rawCwd) {
+    const normCwd = normalizePathForMatch(rawCwd);
+    let matches = rooms.filter((r) => cwdMatchesRoom(r, normCwd));
+    if (matches.length > 1 && rawActor) {
+      const byMember = matches.filter((r) => resolveMemberRef(r, rawActor) !== null);
+      if (byMember.length > 0) matches = byMember;
+    }
+    if (matches.length === 1) {
+      return finishWithRoom(matches[0], "cwd");
+    }
+    if (matches.length > 1) {
+      throw new Error(formatAmbiguousRoomsError(`cwd "${rawCwd}"`, matches));
+    }
+  }
+
+  // 5. Match by `actor` / `you` if uniquely belonging to one room.
+  if (rawActor && rooms.length > 0) {
+    const matches = rooms.filter((r) => resolveMemberRef(r, rawActor) !== null);
+    if (matches.length === 1) {
+      return finishWithRoom(matches[0], "actor");
+    }
+  }
+
+  // 6. Single-room ergonomic fallback when the host only has one group chat room.
+  if (rooms.length === 1) {
+    return finishWithRoom(rooms[0], "onlyRoom");
+  }
+
+  const hint =
+    rooms.length > 0
+      ? ` Available rooms: ${rooms
+          .slice(0, 6)
+          .map((r) => `"${r.title}" (${r.roomId})`)
+          .join(", ")}.`
+      : "";
+  throw new Error(
+    `Provide roomId, roomTitle (from <codexhost_group room="...">), threadId, or cwd to identify the group room.${hint}`,
+  );
+}
+
+function sanitizeStoredMessage(raw, maxExcerptLength = 280) {
+  if (!raw || typeof raw !== "object") return null;
+  if (!Number.isInteger(raw.seq) || raw.seq <= 0) return null;
+  const senderType =
+    raw.senderType === "user" || raw.senderType === "agent" || raw.senderType === "system"
+      ? raw.senderType
+      : "user";
+  const senderName =
+    typeof raw.senderName === "string" && raw.senderName.trim()
+      ? raw.senderName.trim()
+      : typeof raw.senderHandle === "string" && raw.senderHandle.trim()
+        ? raw.senderHandle.trim()
+        : senderType === "system"
+          ? "System"
+          : "User";
+  const cleanContent = stripGroupMentionLinks(typeof raw.content === "string" ? raw.content : "").trim();
+  const excerpt =
+    cleanContent.length > maxExcerptLength
+      ? `${cleanContent.slice(0, Math.max(1, maxExcerptLength - 1)).trimEnd()}…`
+      : cleanContent;
+  const attachments = Array.isArray(raw.attachments)
+    ? raw.attachments
+        .filter((a) => a && typeof a === "object" && typeof a.path === "string" && a.path.trim())
+        .slice(0, 12)
+        .map((a) => ({
+          kind: a.kind === "image" ? "image" : "file",
+          name: typeof a.name === "string" && a.name.trim() ? a.name.trim() : path.basename(a.path),
+          path: a.path.trim(),
+        }))
+    : [];
+
+  return {
+    seq: raw.seq,
+    messageId: typeof raw.messageId === "string" ? raw.messageId : null,
+    senderType,
+    senderMemberId: typeof raw.senderMemberId === "string" ? raw.senderMemberId : null,
+    senderName,
+    replyToSeq: Number.isInteger(raw.replyToSeq) && raw.replyToSeq > 0 ? raw.replyToSeq : null,
+    excerpt,
+    attachments,
+    createdAt: typeof raw.createdAt === "string" ? raw.createdAt : "",
+    durationMs: Number.isInteger(raw.durationMs) && raw.durationMs >= 0 ? raw.durationMs : null,
+  };
+}
+
+/**
+ * Read-only query over `<mapping-store>/groups/<roomId>.messages.jsonl`.
+ * Tolerates corrupt trailing lines (same policy as CodexHost `GroupRooms`).
+ */
+export async function readGroupMessages(hostDataDir, roomId, options = {}) {
+  if (typeof roomId !== "string" || !UUID_RE.test(roomId.trim())) {
+    return { messages: [], totalCount: 0 };
+  }
+  const found = await findExistingGroupFile(hostDataDir, `${roomId.trim()}.messages.jsonl`);
+  if (!found) return { messages: [], totalCount: 0 };
+
+  const seqFilter =
+    Array.isArray(options.seqs) && options.seqs.length > 0
+      ? new Set(options.seqs.filter((n) => Number.isInteger(n) && n > 0))
+      : null;
+  const fromSeq = Number.isInteger(options.fromSeq) && options.fromSeq > 0 ? options.fromSeq : null;
+  const toSeq = Number.isInteger(options.toSeq) && options.toSeq > 0 ? options.toSeq : null;
+  const maxExcerptLength =
+    Number.isInteger(options.maxExcerptLength) && options.maxExcerptLength > 20
+      ? options.maxExcerptLength
+      : 280;
+  const limit =
+    Number.isInteger(options.limit) && options.limit > 0
+      ? Math.min(options.limit, 100)
+      : seqFilter
+        ? seqFilter.size
+        : 10;
+
+  const lines = found.text.split(/\r?\n/u);
+  const parsed = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const item = JSON.parse(trimmed);
+      if (!Number.isInteger(item?.seq) || item.seq <= 0) continue;
+      if (seqFilter && !seqFilter.has(item.seq)) continue;
+      if (fromSeq !== null && item.seq < fromSeq) continue;
+      if (toSeq !== null && item.seq > toSeq) continue;
+      const sanitized = sanitizeStoredMessage(item, maxExcerptLength);
+      if (sanitized) parsed.push(sanitized);
+    } catch {
+      // Tolerate corrupt JSONL lines.
+    }
+  }
+
+  const totalCount = parsed.length;
+  const sliced = seqFilter ? parsed : parsed.slice(-limit);
+  return { messages: sliced, totalCount };
+}
+
+/**
+ * Read-only inspection of `<mapping-store>/groups/<roomId>.memory.md`.
+ */
+export async function readGroupMemoryInfo(hostDataDir, roomId, room = null) {
+  const maxBytes = room?.memoryMaxBytes ?? GROUP_MEMORY_DEFAULT_MAX_BYTES;
+  const version = room?.memoryVersion ?? 0;
+  if (typeof roomId !== "string" || !UUID_RE.test(roomId.trim())) {
+    return {
+      exists: false,
+      version,
+      bytes: 0,
+      maxBytes,
+      hasBoardProtocol: false,
+      content: "",
+    };
+  }
+  const found = await findExistingGroupFile(hostDataDir, `${roomId.trim()}.memory.md`);
+  if (!found) {
+    return {
+      exists: false,
+      version,
+      bytes: 0,
+      maxBytes,
+      hasBoardProtocol: false,
+      content: "",
+    };
+  }
+  const content = found.text;
+  const bytes = Buffer.byteLength(content, "utf8");
+  const hasBoardProtocol =
+    content.includes(GROUP_MEMORY_PROTOCOL_START) ||
+    content.includes("group-task-board") ||
+    content.includes("group_task_list");
+
+  return {
+    exists: bytes > 0,
+    version,
+    bytes,
+    maxBytes,
+    hasBoardProtocol,
+    content,
+  };
 }

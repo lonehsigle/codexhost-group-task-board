@@ -5,14 +5,14 @@
     "en": "Group Task Board (MCP)",
     "zh-CN": "群聊任务协同看板 (MCP)"
   },
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": {
-    "en": "In-place group chat task board in the right sidebar backed by a local MCP server so humans and multi-agent teammates share live task ownership, blockers, and artifacts.",
-    "zh-CN": "内置本地 MCP 服务的群聊任务协同看板：在群聊右侧栏原地管理任务状态、分工交接、待办卡点与交付产物，并与所有群成员 Agent 实时联动。"
+    "en": "Group Chat task board with local MCP server, Leader Mode awareness, live member activity, shared memory sync, and direct @follow-up for CodexHost.",
+    "zh-CN": "深度适配 CodexHost 群聊模式的任务协同看板 (MCP)：支持领队模式默认指派、成员实时运行态、共享群记忆同步、去 @ 安全简报、直发 @跟进与依赖编排。"
   },
   "details": {
-    "en": "Decouples group chat discussion (timeline) from live execution state (task board). Runs a single-instance Host backend exposing a standard local MCP Server (Streamable HTTP + Legacy SSE + optional stdio bridge) with 7 task tools scoped per group room, paired with a right-sidebar board tab inside Group Chat and a cross-room overview & MCP setup page.",
-    "zh-CN": "将多 Agent 群聊的过程讨论（时间线）与实时执行态势（任务看板）解耦。由共享 Host 单实例后端托管本地标准 MCP 服务（支持 Streamable HTTP、Legacy SSE 及 stdio 桥接），为每个群聊提供按 roomId 隔离的任务工具集，并在群聊右侧工作区栏挂载原生任务看板控件，同时提供跨群指挥台与一键 MCP 接入引导。"
+    "en": "Decouples CodexHost Multi-Harness Group Chat discussion (timeline) from live execution state (task board). Runs a single-instance Host backend exposing a standard local MCP Server (Streamable HTTP + Legacy SSE + stdio bridge) with 8 room-aware tools, smart room resolution for slim <codexhost_group> envelopes, live ctx.activity status, @-safe briefs, priority & blockedBy handoff hints, one-click shared room memory sync, direct @follow-up & 0-token system notices, plus an in-place right-sidebar tab and cross-room command page.",
+    "zh-CN": "将 CodexHost 多 Agent 群聊的过程讨论（时间线）与实时执行态势（任务看板）解耦。由共享 Host 单实例后端托管本地标准 MCP 服务（Streamable HTTP + Legacy SSE + stdio 桥接），提供 8 个群聊感知工具：支持 slim <codexhost_group> 房间名/工作目录智能定位、领队模式（新建任务与选项默认领队）、ctx.activity 成员实时运行态、防误唤醒的零 @ 简报、优先级与 blockedBy 前置依赖解锁提示、一键同步群共享记忆、直发 @跟进与 0-Token 系统公告，配套群聊右侧栏原生面板与跨群指挥台。"
   },
   "author": "lonehsigle",
   "repository": "https://github.com/lonehsigle/codexhost-group-task-board",
@@ -85,6 +85,19 @@
       "max": 30,
       "step": 1,
       "default": 2
+    },
+    {
+      "key": "defaultAssignLeader",
+      "type": "boolean",
+      "label": {
+        "en": "Default new tasks to room leader in Leader Mode",
+        "zh-CN": "领队模式下新建任务默认指派领队"
+      },
+      "description": {
+        "en": "Pre-select the room leader as the default assignee in quick-add and create options when Leader Mode is enabled.",
+        "zh-CN": "群聊开启领队模式时，快速新建与展开选项中的负责人默认选中当前领队（仍可手动改选其他成员或未分配）。"
+      },
+      "default": true
     }
   ],
   "web": {

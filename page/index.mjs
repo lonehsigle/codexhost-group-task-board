@@ -28,7 +28,7 @@ export async function mount(root, api) {
 
   const state = {
     locale: api.locale || "en",
-    selectedNav: "needsHuman", // "needsHuman" | roomId
+    selectedNav: "needsHuman", // "needsHuman" | "active" | roomId
     showMcpPanel: true,
     snippetTab: "codex", // codex | claude | json | stdio | memoryRule
     overview: null,
@@ -54,7 +54,73 @@ export async function mount(root, api) {
       state.toast = null;
       const cur = root.querySelector("[data-gtbp-toast]");
       if (cur) cur.hidden = true;
-    }, 2200);
+    }, 2400);
+  }
+
+  function renderSidebarMarkup(overview) {
+    const rooms = overview?.rooms ?? [];
+    const totalNeedsHuman = overview?.needsHumanTasks?.length ?? 0;
+    const totalActive = overview?.activeTasks?.length ?? 0;
+    return `
+      <button type="button" class="gtbp-nav-item${state.selectedNav === "needsHuman" ? " is-active" : ""}" data-gtbp-nav="needsHuman">
+        <span>${escapeHtml(t("page.navNeedsHuman"))}</span>
+        ${totalNeedsHuman > 0 ? `<span class="gtbp-badge-warn">${totalNeedsHuman}</span>` : ""}
+      </button>
+      <button type="button" class="gtbp-nav-item${state.selectedNav === "active" ? " is-active" : ""}" data-gtbp-nav="active">
+        <span>${escapeHtml(t("page.navActive"))}</span>
+        ${totalActive > 0 ? `<span class="gtbp-badge-open">${totalActive}</span>` : ""}
+      </button>
+      <div class="gtbp-nav-section">${escapeHtml(t("page.navRooms"))} (${rooms.length})</div>
+      ${
+        rooms.length === 0
+          ? `<div class="gtb-muted gtbp-no-rooms">${escapeHtml(t("page.noRooms"))}</div>`
+          : rooms
+              .map((r) => {
+                const isRunning = (r.liveActivity?.runningCount ?? 0) > 0;
+                const isWaiting = (r.liveActivity?.waitingCount ?? 0) > 0;
+                return `
+                  <button type="button" class="gtbp-nav-item${state.selectedNav === r.roomId ? " is-active" : ""}" data-gtbp-nav="${escapeHtml(r.roomId)}">
+                    <span class="gtbp-nav-title-wrap">
+                      ${isWaiting ? '<span class="gtb-rt-dot is-waiting"></span>' : isRunning ? '<span class="gtb-rt-dot is-running"></span>' : ""}
+                      ${r.leaderMemberId ? `<span class="gtb-leader-star" title="${escapeHtml(t("hud.leaderBadge"))}">★</span>` : ""}
+                      <span class="gtbp-nav-title">${escapeHtml(r.title)}</span>
+                      ${r.relayPaused ? '<span class="gtbp-paused-mark" title="Relay paused">⏸</span>' : ""}
+                    </span>
+                    <span class="gtbp-nav-badges">
+                      ${r.counts.needsHuman > 0 ? `<span class="gtbp-badge-warn">${r.counts.needsHuman}</span>` : ""}
+                      ${r.counts.open > 0 ? `<span class="gtbp-badge-open">${r.counts.open}</span>` : ""}
+                    </span>
+                  </button>
+                `;
+              })
+              .join("")
+      }
+    `;
+  }
+
+  function bindSidebarNavEvents() {
+    for (const btn of root.querySelectorAll("[data-gtbp-nav]")) {
+      btn.addEventListener("click", () => {
+        state.selectedNav = btn.getAttribute("data-gtbp-nav") || "needsHuman";
+        render();
+      });
+    }
+  }
+
+  async function refreshSidebarCountsOnly() {
+    if (disposed) return;
+    try {
+      const next = await invoke("board.overview");
+      if (disposed) return;
+      state.overview = next;
+      const sidebarEl = root.querySelector("[data-gtbp-sidebar]");
+      if (sidebarEl) {
+        sidebarEl.innerHTML = renderSidebarMarkup(next);
+        bindSidebarNavEvents();
+      }
+    } catch {
+      // Non-fatal background sync.
+    }
   }
 
   async function refreshOverview() {
@@ -66,6 +132,7 @@ export async function mount(root, api) {
       state.error = null;
       if (
         state.selectedNav !== "needsHuman" &&
+        state.selectedNav !== "active" &&
         !overview.rooms.some((r) => r.roomId === state.selectedNav)
       ) {
         state.selectedNav = overview.rooms[0]?.roomId ?? "needsHuman";
@@ -82,6 +149,7 @@ export async function mount(root, api) {
 
   function renderMcpSection(overview) {
     const mcp = overview?.mcp ?? { running: false, port: null, url: null, sseUrl: null, error: null };
+    const bridge = overview?.bridge ?? { available: false };
     const settings = overview?.settings ?? { mcpEnabled: true, mcpPort: 39741, hasToken: false };
     const snippets = buildMcpSnippets({
       url: mcp.url,
@@ -90,7 +158,7 @@ export async function mount(root, api) {
       hasToken: settings.hasToken,
     });
     const activeRoom =
-      state.selectedNav !== "needsHuman"
+      state.selectedNav !== "needsHuman" && state.selectedNav !== "active"
         ? (overview?.rooms ?? []).find((r) => r.roomId === state.selectedNav) ?? null
         : (overview?.rooms ?? [])[0] ?? null;
 
@@ -100,6 +168,7 @@ export async function mount(root, api) {
       json: snippets.json,
       stdio: snippets.stdio,
       memoryRule: buildGroupMemoryProtocol({
+        room: activeRoom,
         roomId: activeRoom?.roomId,
         roomTitle: activeRoom?.title,
         locale: state.locale,
@@ -115,6 +184,9 @@ export async function mount(root, api) {
         ? `${t("header.mcpError")}: ${mcp.error}`
         : t("header.mcpOffline");
 
+    const showMemorySyncBtn =
+      state.snippetTab === "memoryRule" && bridge.available && activeRoom !== null;
+
     return `
       <section class="gtbp-mcp-card">
         <div class="gtbp-mcp-head">
@@ -122,6 +194,9 @@ export async function mount(root, api) {
             <strong>${escapeHtml(t("page.mcpPanel"))}</strong>
             <span class="gtb-mcp-badge ${badgeClass}">
               <span class="gtb-dot"></span>${escapeHtml(badgeText)}
+            </span>
+            <span class="gtb-mcp-badge ${bridge.available ? "is-online" : "is-offline"}">
+              <span class="gtb-dot"></span>${escapeHtml(bridge.available ? t("page.bridgeOnline") : t("page.bridgeOffline"))}
             </span>
           </div>
           <div class="gtbp-mcp-head-right">
@@ -165,7 +240,14 @@ export async function mount(root, api) {
                         `<button type="button" class="gtb-filter-pill${state.snippetTab === key ? " is-active" : ""}" data-gtbp-snippet-tab="${key}">${escapeHtml(t(labelKey))}</button>`,
                     )
                     .join("")}
-                  <button type="button" class="gtb-btn-primary gtbp-copy-snippet" data-gtbp-copy-snippet>${escapeHtml(t("detail.artifactCopy").replace("路径", "").trim() || "Copy")}</button>
+                  <div class="gtbp-tabs-actions">
+                    ${
+                      showMemorySyncBtn
+                        ? `<button type="button" class="gtb-btn-secondary" data-gtbp-sync-room-memory="${escapeHtml(activeRoom.roomId)}">${escapeHtml(t("header.syncMemory"))}</button>`
+                        : ""
+                    }
+                    <button type="button" class="gtb-btn-primary" data-gtbp-copy-snippet>${escapeHtml(t("page.copySnippet"))}</button>
+                  </div>
                 </div>
 
                 <pre class="gtbp-code" data-gtbp-snippet-code><code>${escapeHtml(activeSnippet)}</code></pre>
@@ -188,35 +270,59 @@ export async function mount(root, api) {
     `;
   }
 
-  function renderNeedsHumanQueue(overview) {
-    const items = overview?.needsHumanTasks ?? [];
+  function renderTaskQueue(items, { titleKey, emptyKey, isNeedsHumanQueue }) {
+    const canSendDirect = state.overview?.bridge?.available === true;
     if (items.length === 0) {
       return `
         <div class="gtbp-queue-empty">
-          <div class="gtb-empty-title">${escapeHtml(t("page.allNeedsHumanTitle"))}</div>
-          <p class="gtb-empty-body">${escapeHtml(t("page.allNeedsHumanEmpty"))}</p>
+          <div class="gtb-empty-title">${escapeHtml(t(titleKey))}</div>
+          <p class="gtb-empty-body">${escapeHtml(t(emptyKey))}</p>
         </div>
       `;
     }
     return `
       <div class="gtbp-queue">
-        <h3 class="gtbp-queue-title">${escapeHtml(t("page.allNeedsHumanTitle"))} (${items.length})</h3>
+        <h3 class="gtbp-queue-title">${escapeHtml(t(titleKey))} (${items.length})</h3>
         <div class="gtbp-queue-list">
           ${items
             .map(
               (task) => `
-                <article class="gtb-card is-needs-human">
+                <article class="gtb-card${task.needsHuman ? " is-needs-human" : ""}${task.priority === "high" ? " is-high-priority" : ""}">
                   <div class="gtb-card-top">
-                    <span class="gtb-meta-chip">${escapeHtml(task.roomTitle)}</span>
+                    <span class="gtb-meta-chip">${task.roomMode === "leader" ? "★ " : ""}${escapeHtml(task.roomTitle)}</span>
                     <span class="gtb-short-id">#${task.shortId}</span>
+                    ${task.priority === "high" ? `<span class="gtb-prio-badge is-high">${escapeHtml(t("priority.high"))}</span>` : ""}
                     <span class="gtb-meta-chip">${escapeHtml(t(`status.${task.status}`))}</span>
+                    ${
+                      task.assigneeDisplayName
+                        ? `<span class="gtb-meta-chip">
+                            ${escapeHtml(task.assigneeDisplayName)}
+                            ${task.assigneeRuntimeState === "running" ? '<span class="gtb-rt-dot is-running"></span>' : ""}
+                            ${task.assigneeRuntimeState === "waiting" ? '<span class="gtb-rt-dot is-waiting"></span>' : ""}
+                          </span>`
+                        : ""
+                    }
+                    ${task.roomRelayPaused ? `<span class="gtb-hud-pill is-danger">⏸ ${escapeHtml(t("hud.relayPaused"))}</span>` : ""}
                     <span class="gtb-meta-time">${escapeHtml(formatRelativeTime(task.updatedAt, t))}</span>
                   </div>
                   <div class="gtbp-queue-task-title">${escapeHtml(task.title)}</div>
                   ${task.progressNote ? `<p class="gtb-card-note">${escapeHtml(task.progressNote)}</p>` : ""}
                   <div class="gtb-card-actions">
                     <button type="button" class="gtb-btn-secondary" data-gtbp-open-room="${escapeHtml(task.scopeId)}">${escapeHtml(t("page.openRoom"))}</button>
-                    <button type="button" class="gtb-btn-ghost" data-gtbp-clear-needs="${escapeHtml(task.scopeId)}" data-gtbp-task-id="${escapeHtml(task.id)}">${escapeHtml(t("page.resolveNeedsHuman"))}</button>
+                    ${
+                      canSendDirect && task.isGroup
+                        ? `<button type="button" class="gtb-btn-ghost gtb-accent-text" data-gtbp-send-followup="${escapeHtml(task.scopeId)}" data-gtbp-task-id="${escapeHtml(task.id)}">${escapeHtml(
+                            !task.assigneeDisplayName && task.roomMode === "leader"
+                              ? t("card.sendFollowUpLeader")
+                              : t("card.sendFollowUp"),
+                          )}</button>`
+                        : ""
+                    }
+                    ${
+                      isNeedsHumanQueue || task.needsHuman
+                        ? `<button type="button" class="gtb-btn-ghost" data-gtbp-clear-needs="${escapeHtml(task.scopeId)}" data-gtbp-task-id="${escapeHtml(task.id)}">${escapeHtml(t("page.resolveNeedsHuman"))}</button>`
+                        : ""
+                    }
                     <button type="button" class="gtb-btn-ghost" data-gtbp-mark-done="${escapeHtml(task.scopeId)}" data-gtbp-task-id="${escapeHtml(task.id)}">${escapeHtml(t("page.markDone"))}</button>
                   </div>
                 </article>
@@ -236,8 +342,21 @@ export async function mount(root, api) {
     }
 
     const overview = state.overview;
-    const rooms = overview?.rooms ?? [];
-    const totalNeedsHuman = overview?.needsHumanTasks?.length ?? 0;
+
+    const mainContent =
+      state.selectedNav === "needsHuman"
+        ? renderTaskQueue(overview?.needsHumanTasks ?? [], {
+            titleKey: "page.allNeedsHumanTitle",
+            emptyKey: "page.allNeedsHumanEmpty",
+            isNeedsHumanQueue: true,
+          })
+        : state.selectedNav === "active"
+          ? renderTaskQueue(overview?.activeTasks ?? [], {
+              titleKey: "page.allActiveTitle",
+              emptyKey: "page.allActiveEmpty",
+              isNeedsHumanQueue: false,
+            })
+          : "";
 
     root.innerHTML = `
       <div class="gtbp-wrap">
@@ -254,33 +373,12 @@ export async function mount(root, api) {
         ${renderMcpSection(overview)}
 
         <div class="gtbp-main">
-          <aside class="gtbp-sidebar">
-            <button type="button" class="gtbp-nav-item${state.selectedNav === "needsHuman" ? " is-active" : ""}" data-gtbp-nav="needsHuman">
-              <span>${escapeHtml(t("page.navNeedsHuman"))}</span>
-              ${totalNeedsHuman > 0 ? `<span class="gtbp-badge-warn">${totalNeedsHuman}</span>` : ""}
-            </button>
-            <div class="gtbp-nav-section">${escapeHtml(t("page.navRooms"))} (${rooms.length})</div>
-            ${
-              rooms.length === 0
-                ? `<div class="gtb-muted gtbp-no-rooms">${escapeHtml(t("page.noRooms"))}</div>`
-                : rooms
-                    .map(
-                      (r) => `
-                        <button type="button" class="gtbp-nav-item${state.selectedNav === r.roomId ? " is-active" : ""}" data-gtbp-nav="${escapeHtml(r.roomId)}">
-                          <span class="gtbp-nav-title">${escapeHtml(r.title)}</span>
-                          <span class="gtbp-nav-badges">
-                            ${r.counts.needsHuman > 0 ? `<span class="gtbp-badge-warn">${r.counts.needsHuman}</span>` : ""}
-                            ${r.counts.open > 0 ? `<span class="gtbp-badge-open">${r.counts.open}</span>` : ""}
-                          </span>
-                        </button>
-                      `,
-                    )
-                    .join("")
-            }
+          <aside class="gtbp-sidebar" data-gtbp-sidebar>
+            ${renderSidebarMarkup(overview)}
           </aside>
 
           <main class="gtbp-content" data-gtbp-content>
-            ${state.selectedNav === "needsHuman" ? renderNeedsHumanQueue(overview) : ""}
+            ${mainContent}
           </main>
         </div>
 
@@ -288,7 +386,6 @@ export async function mount(root, api) {
       </div>
     `;
 
-    // Bind page events
     root.querySelector("[data-gtbp-refresh]")?.addEventListener("click", () => {
       void refreshOverview();
     });
@@ -311,6 +408,28 @@ export async function mount(root, api) {
       showToast(ok ? t("header.copied") : t("header.copyFailed"));
     });
 
+    root.querySelector("[data-gtbp-sync-room-memory]")?.addEventListener("click", async (e) => {
+      const roomId = e.currentTarget.getAttribute("data-gtbp-sync-room-memory");
+      if (!roomId) return;
+      try {
+        const res = await invoke("group.syncMemoryProtocol", {
+          scopeId: roomId,
+          locale: state.locale,
+        });
+        showToast(
+          res.updated
+            ? t("header.memorySyncedToast", { version: res.memoryVersion })
+            : t("header.memoryUpToDate"),
+        );
+        await refreshSidebarCountsOnly();
+      } catch (error) {
+        state.error = t("error.action", {
+          message: error instanceof Error ? error.message : String(error),
+        });
+        render();
+      }
+    });
+
     root.querySelector("[data-gtbp-port-form]")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       const portInput = root.querySelector("[data-gtbp-port-input]");
@@ -328,17 +447,35 @@ export async function mount(root, api) {
       }
     });
 
-    for (const btn of root.querySelectorAll("[data-gtbp-nav]")) {
-      btn.addEventListener("click", () => {
-        state.selectedNav = btn.getAttribute("data-gtbp-nav") || "needsHuman";
-        render();
-      });
-    }
+    bindSidebarNavEvents();
 
     for (const btn of root.querySelectorAll("[data-gtbp-open-room]")) {
       btn.addEventListener("click", () => {
         state.selectedNav = btn.getAttribute("data-gtbp-open-room") || "needsHuman";
         render();
+      });
+    }
+
+    for (const btn of root.querySelectorAll("[data-gtbp-send-followup]")) {
+      btn.addEventListener("click", async () => {
+        const scopeId = btn.getAttribute("data-gtbp-send-followup");
+        const taskId = btn.getAttribute("data-gtbp-task-id");
+        if (!scopeId || !taskId) return;
+        try {
+          const res = await invoke("group.postFollowUp", { scopeId, taskId, locale: state.locale });
+          if (res.targetName && res.targetMuted) {
+            showToast(t("card.followUpSentMuted", { target: res.targetName, seq: res.seq ?? "?" }));
+          } else if (res.targetName) {
+            showToast(t("card.followUpSent", { target: res.targetName, seq: res.seq ?? "?" }));
+          } else {
+            showToast(t("card.followUpSentRoom", { seq: res.seq ?? "?" }));
+          }
+        } catch (error) {
+          state.error = t("error.action", {
+            message: error instanceof Error ? error.message : String(error),
+          });
+          render();
+        }
       });
     }
 
@@ -363,7 +500,7 @@ export async function mount(root, api) {
     }
 
     // Mount reusable board view for selected room
-    if (state.selectedNav !== "needsHuman") {
+    if (state.selectedNav !== "needsHuman" && state.selectedNav !== "active") {
       const contentEl = root.querySelector("[data-gtbp-content]");
       if (contentEl) {
         boardController = mountTaskBoardView({
@@ -375,12 +512,7 @@ export async function mount(root, api) {
           initialScopeId: state.selectedNav,
           allowScopeSwitch: false,
           onBoardChanged: () => {
-            // Keep sidebar counts updated after mutations.
-            void invoke("board.overview")
-              .then((next) => {
-                if (!disposed) state.overview = next;
-              })
-              .catch(() => undefined);
+            void refreshSidebarCountsOnly();
           },
         });
       }

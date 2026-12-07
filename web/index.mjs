@@ -1,4 +1,5 @@
 import { mountTaskBoardView } from "../shared/board-view.mjs";
+import { createTranslator } from "../shared/i18n.mjs";
 
 const STRIP_ICON_SVG =
   "data:image/svg+xml," +
@@ -41,6 +42,11 @@ export function activate(api) {
   const invoke = (method, params) =>
     api.backend.invoke(method, params === undefined ? undefined : cleanJson(params));
 
+  const openThread =
+    api.navigate && typeof api.navigate.openThread === "function"
+      ? (threadId) => api.navigate.openThread(threadId)
+      : null;
+
   // Keep backend MCP server in sync when users change settings in the extension detail modal.
   let syncingSettings = false;
   const stopStorage = api.storage.onChange((values) => {
@@ -79,11 +85,23 @@ export function activate(api) {
           compact: true,
           initialSessionId: context.sessionId,
           allowScopeSwitch: true,
+          onNavigateThread: openThread,
+          onTitleChange: ({ counts, locale }) => {
+            if (typeof context.setTitle !== "function") return;
+            const tr = createTranslator(locale);
+            if ((counts?.needsHuman ?? 0) > 0) {
+              context.setTitle(tr("tab.titleNeedsHuman", { count: counts.needsHuman }));
+            } else if ((counts?.open ?? 0) > 0) {
+              context.setTitle(tr("tab.titleCount", { count: counts.open }));
+            } else {
+              context.setTitle(null);
+            }
+          },
         });
 
         const stopSession = context.onSessionChange((nextSession) => {
           if (nextSession?.id) {
-            view.setSession(nextSession.id);
+            void view.setSession(nextSession.id);
           }
         });
 
@@ -97,6 +115,9 @@ export function activate(api) {
           langObserver.disconnect();
           stopSession();
           view.dispose();
+          if (typeof context.setTitle === "function") {
+            context.setTitle(null);
+          }
         };
       },
     });
