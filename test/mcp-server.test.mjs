@@ -209,9 +209,10 @@ async function rpc(url, body, headers = {}) {
   };
 }
 
-test("McpTaskServer supports Streamable HTTP, 8 tools, slim roomTitle resolution, live activity, blockedBy handoff, and resources", async () => {
+test("McpTaskServer supports Streamable HTTP, dual-mode 8/10 tools, slim roomTitle resolution, live activity, blockedBy handoff, and resources", async () => {
   const { hostDataDir, extDataDir } = await setupFixture();
   const store = new TaskBoardStore(extDataDir);
+  let autoCollab = false;
   const bridge = new HostGroupBridge({
     hostDataDir,
     ctx: {
@@ -235,7 +236,12 @@ test("McpTaskServer supports Streamable HTTP, 8 tools, slim roomTitle resolution
       },
     },
   });
-  const mcp = new McpTaskServer({ store, hostDataDir, bridge });
+  const mcp = new McpTaskServer({
+    store,
+    hostDataDir,
+    bridge,
+    isAutoCollabEnabled: () => autoCollab,
+  });
   try {
     const status = await mcp.start({ port: 0, token: "secret-123" });
     assert.equal(status.running, true);
@@ -262,7 +268,7 @@ test("McpTaskServer supports Streamable HTTP, 8 tools, slim roomTitle resolution
 
     const authHeaders = { authorization: "Bearer secret-123" };
 
-    // Initialize + session header
+    // Initialize + session header (manual mode by default)
     const init = await rpc(
       status.url,
       {
@@ -274,7 +280,9 @@ test("McpTaskServer supports Streamable HTTP, 8 tools, slim roomTitle resolution
       authHeaders,
     );
     assert.equal(init.status, 200);
+    assert.equal(init.json.result.capabilities.tools.listChanged, true);
     assert.match(init.json.result.instructions, /Leader Mode/);
+    assert.doesNotMatch(init.json.result.instructions, /group_task_claim/);
     const sessionId = init.headers.get("mcp-session-id");
     assert.ok(sessionId);
 
@@ -287,13 +295,56 @@ test("McpTaskServer supports Streamable HTTP, 8 tools, slim roomTitle resolution
     assert.equal(notif.status, 202);
     assert.equal(notif.json, null);
 
-    // tools/list returns all 8 tools
-    const listTools = await rpc(
+    // Default manual mode exposes 8 core tools (hides group_task_claim & group_task_dispatch)
+    const listManualTools = await rpc(
       status.url,
       { jsonrpc: "2.0", id: 2, method: "tools/list" },
       authHeaders,
     );
-    assert.equal(listTools.json.result.tools.length, 8);
+    assert.equal(listManualTools.json.result.tools.length, 8);
+    const manualToolNames = listManualTools.json.result.tools.map((t) => t.name);
+    assert.ok(!manualToolNames.includes("group_task_claim"));
+    assert.ok(!manualToolNames.includes("group_task_dispatch"));
+
+    // Calling heavy collab tools while disabled returns a clear error
+    const claimDenied = await rpc(
+      status.url,
+      {
+        jsonrpc: "2.0",
+        id: 21,
+        method: "tools/call",
+        params: { name: "group_task_claim", arguments: { roomId: ROOM_ID } },
+      },
+      authHeaders,
+    );
+    assert.equal(claimDenied.json.result.isError, true);
+    assert.match(claimDenied.json.result.content[0].text, /Auto-dispatch collaboration mode is currently OFF/i);
+
+    const dispatchDenied = await rpc(
+      status.url,
+      {
+        jsonrpc: "2.0",
+        id: 22,
+        method: "tools/call",
+        params: { name: "group_task_dispatch", arguments: { roomId: ROOM_ID, task: "#1" } },
+      },
+      authHeaders,
+    );
+    assert.equal(dispatchDenied.json.result.isError, true);
+    assert.match(dispatchDenied.json.result.content[0].text, /Auto-dispatch collaboration mode is currently OFF/i);
+
+    // Turning auto-collab ON dynamically expands tools/list to 10 tools
+    autoCollab = true;
+    const listAutoTools = await rpc(
+      status.url,
+      { jsonrpc: "2.0", id: 23, method: "tools/list" },
+      authHeaders,
+    );
+    assert.equal(listAutoTools.json.result.tools.length, 10);
+    const toolNames = listAutoTools.json.result.tools.map((t) => t.name);
+    assert.ok(toolNames.includes("group_task_claim"));
+    assert.ok(toolNames.includes("group_task_dispatch"));
+    autoCollab = false;
 
     // 1. group_rooms_list exposes Leader Mode & live activity without '@' prefix
     const roomsRes = await rpc(
@@ -328,7 +379,8 @@ test("McpTaskServer supports Streamable HTTP, 8 tools, slim roomTitle resolution
     );
     assert.equal(ctxRes.json.result.isError, false);
     assert.equal(ctxRes.json.result.structuredContent.scopeId, ROOM_ID);
-    assert.match(ctxRes.json.result.content[0].text, /Leader mode: Codex Lead is the room leader/i);
+    assert.match(ctxRes.json.result.content[0].text, /Leader mode \(manual collaboration\): Codex Lead is the room leader/i);
+    assert.doesNotMatch(ctxRes.json.result.content[0].text, /group_task_claim/);
     assert.match(ctxRes.json.result.content[0].text, /Keep MCP zero-dependency/);
     assert.match(ctxRes.json.result.content[0].text, /#5/);
 
@@ -636,6 +688,10 @@ test("backend activate(ctx) integrates Host bridge (follow-up, system notice, sh
     assert.equal(status.mcp.running, true);
     assert.equal(status.bridge.available, true);
     assert.equal(status.bridge.hasActivityApi, true);
+    // Default mode is manual collaboration (autoDispatchOnIdle=false, 8 tools, dispatcher off)
+    assert.equal(status.settings.autoDispatchOnIdle, false);
+    assert.equal(status.dispatcher.enabled, false);
+    assert.equal(status.tools.length, 8);
 
     const scopeProbe = await handlers.get("session.scope")({ sessionId: "thread-claude-1" });
     strictJsonCheck(scopeProbe);
@@ -653,10 +709,33 @@ test("backend activate(ctx) integrates Host bridge (follow-up, system notice, sh
     assert.equal(created.task.shortId, 1);
     assert.equal(created.task.assignee, "Claude Reviewer");
 
+    // In default manual mode, task.dispatch (auto) & task.claim reject cleanly,
+    // and task.create(notifyGroup: true) does not auto-dispatch or queue.
+    await assert.rejects(
+      () => handlers.get("task.dispatch")({ scopeId: ROOM_ID, taskId: created.task.id, mode: "auto" }),
+      /未开启|Auto-dispatch/i,
+    );
+    await assert.rejects(
+      () => handlers.get("task.claim")({ scopeId: ROOM_ID, taskId: created.task.id }),
+      /未开启|Auto-dispatch/i,
+    );
+    const manualCreateNoDispatch = await handlers.get("task.create")({
+      scopeId: ROOM_ID,
+      title: "Manual mode task stays plain",
+      assignee: CLAUDE_MEMBER_ID,
+      notifyGroup: true,
+      locale: "zh-CN",
+    });
+    strictJsonCheck(manualCreateNoDispatch);
+    assert.equal(manualCreateNoDispatch.dispatch.disabled, true);
+    assert.equal(manualCreateNoDispatch.dispatch.sent, false);
+    assert.equal(manualCreateNoDispatch.task.dispatchState, "none");
+
     const ctxResolved = await handlers.get("context.resolve")({ sessionId: "thread-claude-1" });
     strictJsonCheck(ctxResolved);
     assert.equal(ctxResolved.mode, "group");
     assert.equal(ctxResolved.defaultAssignLeader, true);
+    assert.equal(ctxResolved.autoDispatchOnIdle, false);
     assert.equal(ctxResolved.room.leaderDisplayName, "Codex Lead");
     assert.equal(ctxResolved.room.liveActivity.runningCount, 1);
     assert.equal(ctxResolved.sourceMessages["5"].senderName, "Human");
@@ -666,7 +745,7 @@ test("backend activate(ctx) integrates Host bridge (follow-up, system notice, sh
     strictJsonCheck(recentMsgs);
     assert.equal(recentMsgs.messages.length, 1);
 
-    // Direct @follow-up posts canonical group-member:// link + targetMemberIds + replyToSeq
+    // Direct @follow-up in manual mode posts canonical group-member:// link without group_task_claim or dispatchState mutation
     const followUp = await handlers.get("group.postFollowUp")({
       scopeId: ROOM_ID,
       taskId: created.task.id,
@@ -677,8 +756,12 @@ test("backend activate(ctx) integrates Host bridge (follow-up, system notice, sh
     assert.equal(followUp.targetName, "Claude Reviewer");
     const postCall = mockHost.calls.find((c) => c.url === "/v1/group/post");
     assert.ok(postCall.body.content.includes(`[@Claude Reviewer](group-member://${CLAUDE_MEMBER_ID})`));
+    assert.doesNotMatch(postCall.body.content, /group_task_claim/);
     assert.deepEqual(postCall.body.targetMemberIds, [CLAUDE_MEMBER_ID]);
     assert.equal(postCall.body.replyToSeq, 5);
+    const boardAfterManualFollowUp = await handlers.get("board.get")({ scopeId: ROOM_ID });
+    const createdAfterManualFollowUp = boardAfterManualFollowUp.board.tasks.find((t) => t.id === created.task.id);
+    assert.equal(createdAfterManualFollowUp.dispatchState, "none");
 
     // Direct @follow-up with targetMode: "leader" targets the room leader even when task is assigned to another member
     const leaderPing = await handlers.get("group.postFollowUp")({
@@ -690,18 +773,22 @@ test("backend activate(ctx) integrates Host bridge (follow-up, system notice, sh
     strictJsonCheck(leaderPing);
     assert.equal(leaderPing.targetName, "Codex Lead");
 
-    // Create task using '领队' alias + notifyGroup: true dispatches directly to the leader
-    const dispatched = await handlers.get("task.create")({
-      scopeId: ROOM_ID,
-      title: "Coordinate release checklist",
-      assignee: "领队",
-      notifyGroup: true,
-      locale: "zh-CN",
-    });
-    strictJsonCheck(dispatched);
-    assert.equal(dispatched.task.assigneeMemberId, CODEX_MEMBER_ID);
-    assert.equal(dispatched.dispatch.sent, true);
-    assert.equal(dispatched.dispatch.targetName, "Codex Lead");
+    // Sync memory protocol in manual mode writes classic manual rules (no group_task_claim / group_task_dispatch)
+    const memSyncManual = await handlers.get("group.syncMemoryProtocol")({ scopeId: ROOM_ID, locale: "zh-CN" });
+    strictJsonCheck(memSyncManual);
+    assert.equal(memSyncManual.updated, true);
+    assert.equal(memSyncManual.memoryVersion, 2);
+    assert.match(mockHost.getMemory().memoryText, /Keep MCP zero-dependency/);
+    assert.match(mockHost.getMemory().memoryText, /领队模式/);
+    assert.doesNotMatch(mockHost.getMemory().memoryText, /group_task_claim/);
+
+    // Direct session.scope also maps raw roomId and group:<roomId> to the group board
+    const byRoomIdScope = await handlers.get("session.scope")({ sessionId: ROOM_ID });
+    assert.equal(byRoomIdScope.mode, "group");
+    assert.equal(byRoomIdScope.scopeId, ROOM_ID);
+    const byGroupPrefixScope = await handlers.get("session.scope")({ sessionId: `group:${ROOM_ID}` });
+    assert.equal(byGroupPrefixScope.mode, "group");
+    assert.equal(byGroupPrefixScope.scopeId, ROOM_ID);
 
     // System notice posts 0-token notice without @ mentions, never writes settings or restarts MCP
     const startedAtBeforeNotice = status.mcp.startedAt;
@@ -731,22 +818,64 @@ test("backend activate(ctx) integrates Host bridge (follow-up, system notice, sh
     assert.equal(nonMcpApply.settings.defaultAssignLeader, false);
     assert.equal(nonMcpApply.mcp.startedAt, startedAtBeforeNotice);
 
+    // Enable Auto-Dispatch Heavy Collaboration via toggle without restarting MCP -> expands to 10 tools
+    const enableHeavy = await handlers.get("settings.apply")({ autoDispatchOnIdle: true });
+    strictJsonCheck(enableHeavy);
+    assert.equal(enableHeavy.settings.autoDispatchOnIdle, true);
+    assert.equal(enableHeavy.dispatcher.enabled, true);
+    assert.equal(enableHeavy.mcp.startedAt, startedAtBeforeNotice);
+    const statusAfterEnable = await handlers.get("status")();
+    assert.equal(statusAfterEnable.tools.length, 10);
+
+    // Create task using '领队' alias + notifyGroup: true: because Codex Lead is currently `running`,
+    // smart auto-dispatch safely queues it on the board instead of interrupting the busy leader!
+    const dispatched = await handlers.get("task.create")({
+      scopeId: ROOM_ID,
+      title: "Coordinate release checklist",
+      assignee: "领队",
+      notifyGroup: true,
+      locale: "zh-CN",
+    });
+    strictJsonCheck(dispatched);
+    assert.equal(dispatched.task.assigneeMemberId, CODEX_MEMBER_ID);
+    assert.equal(dispatched.dispatch.action, "queued");
+    assert.equal(dispatched.dispatch.queued, true);
+    assert.equal(dispatched.dispatch.sent, false);
+    assert.equal(dispatched.dispatch.queueReason, "member_busy");
+    assert.equal(dispatched.dispatch.targetName, "Codex Lead");
+    assert.equal(dispatched.task.dispatchState, "queued");
+
+    // Creating a task for an IDLE member (Claude Reviewer) with notifyGroup: true dispatches immediately!
+    const idleDispatched = await handlers.get("task.create")({
+      scopeId: ROOM_ID,
+      title: "Verify idle teammate instant dispatch",
+      assignee: CLAUDE_MEMBER_ID,
+      notifyGroup: true,
+      locale: "zh-CN",
+    });
+    strictJsonCheck(idleDispatched);
+    assert.equal(idleDispatched.dispatch.action, "dispatched");
+    assert.equal(idleDispatched.dispatch.sent, true);
+    assert.equal(idleDispatched.dispatch.targetName, "Claude Reviewer");
+    assert.equal(idleDispatched.task.dispatchState, "dispatched");
+    assert.ok(idleDispatched.task.dispatchMessageSeq > 0);
+
     // Concurrent describeHarness deduplication keeps Host IPC count minimal
     assert.ok(describeHarnessCalls <= 2, `Expected <=2 harness IPC calls, got ${describeHarnessCalls}`);
 
-    // Sync memory protocol is idempotent and preserves existing memory notes
+    // Re-syncing memory protocol after enabling heavy collab upgrades block idempotently with group_task_claim
     const memSync1 = await handlers.get("group.syncMemoryProtocol")({ scopeId: ROOM_ID, locale: "zh-CN" });
     strictJsonCheck(memSync1);
     assert.equal(memSync1.updated, true);
-    assert.equal(memSync1.memoryVersion, 2);
+    assert.equal(memSync1.memoryVersion, 3);
     assert.match(mockHost.getMemory().memoryText, /Keep MCP zero-dependency/);
-    assert.match(mockHost.getMemory().memoryText, /领队模式/);
+    assert.match(mockHost.getMemory().memoryText, /group_task_claim/);
 
     const memSync2 = await handlers.get("group.syncMemoryProtocol")({ scopeId: ROOM_ID, locale: "zh-CN" });
     assert.equal(memSync2.updated, false);
-    assert.equal(memSync2.memoryVersion, 2);
+    assert.equal(memSync2.memoryVersion, 3);
 
-    // Regression: group.postFollowUp must ignore removed assignees and fall back to the active room leader
+    // Regression: removed assignee falls back to the active room leader (who is running -> safely queued on auto, dispatched on now)
     const removedAssigned = await handlers.get("task.create")({
       scopeId: ROOM_ID,
       title: "Orphaned task owned by removed member",
@@ -755,7 +884,9 @@ test("backend activate(ctx) integrates Host bridge (follow-up, system notice, sh
       locale: "zh-CN",
     });
     strictJsonCheck(removedAssigned);
-    assert.equal(removedAssigned.dispatch.sent, true);
+    assert.equal(removedAssigned.dispatch.action, "queued");
+    assert.equal(removedAssigned.dispatch.queued, true);
+    assert.equal(removedAssigned.dispatch.queueReason, "member_busy");
     assert.equal(removedAssigned.dispatch.targetName, "Codex Lead");
 
     const removedFollowUp = await handlers.get("group.postFollowUp")({
@@ -765,6 +896,7 @@ test("backend activate(ctx) integrates Host bridge (follow-up, system notice, sh
     });
     strictJsonCheck(removedFollowUp);
     assert.equal(removedFollowUp.targetName, "Codex Lead");
+    assert.equal(removedFollowUp.targetBusy, true);
     const lastPostCall = mockHost.calls.filter((c) => c.url === "/v1/group/post").at(-1);
     assert.deepEqual(lastPostCall.body.targetMemberIds, [CODEX_MEMBER_ID]);
 
@@ -773,12 +905,334 @@ test("backend activate(ctx) integrates Host bridge (follow-up, system notice, sh
     const cleared = await handlers.get("tasks.clearCompleted")({ scopeId: ROOM_ID });
     strictJsonCheck(cleared);
     assert.equal(cleared.removedCount, 1);
-    assert.equal(cleared.board.tasks.length, 2);
+    assert.equal(cleared.board.tasks.length, 4);
 
-    // Manifest sanity check
+    // Manifest sanity check (autoDispatchOnIdle defaults to false)
     const manifest = JSON.parse(await readFile(path.resolve("manifest.json"), "utf8"));
     assert.equal(manifest.manifestVersion, 2);
-    assert.equal(manifest.version, "1.1.2");
+    assert.equal(manifest.version, "1.2.0");
+    const autoDispatchSchema = manifest.settingsSchema.find((s) => s.key === "autoDispatchOnIdle");
+    assert.equal(autoDispatchSchema?.default, false);
+  } finally {
+    await dispose?.();
+    await mockHost.close();
+    await rm(hostDataDir, { recursive: true, force: true });
+  }
+});
+
+test("End-to-end busy-member collaboration: leader queues tasks on board, member gets nextClaimable on done, and idle auto-dispatcher wakes teammate", async () => {
+  const { hostDataDir, extDataDir } = await setupFixture();
+  const mockHost = await startMockHostExternalApi(hostDataDir);
+  let claudeState = "running"; // Claude Reviewer starts BUSY working on another task
+  let codexState = "idle"; // Codex Lead is currently idle coordinating
+  let savedSettings = {
+    mcpEnabled: true,
+    mcpPort: 49843,
+    mcpToken: "",
+    pollIntervalSec: 2,
+    defaultAssignLeader: true,
+    autoDispatchOnIdle: true,
+  };
+  const handlers = new Map();
+  let dispose;
+  try {
+    dispose = await activate({
+      extensionId: "group-task-board",
+      extensionDir: path.resolve("."),
+      dataDir: extDataDir,
+      readSettings: async () => savedSettings,
+      writeSettings: async (next) => {
+        savedSettings = next;
+        return savedSettings;
+      },
+      activity: {
+        read: async () => ({
+          epoch: "e-collab",
+          revision: 9,
+          running: claudeState === "running" ? 1 : 0,
+          waiting: claudeState === "waiting" ? 1 : 0,
+          sessions: [
+            { threadId: "thread-codex-1", title: "Lead", project: "demo", state: codexState, updatedAt: Date.now() },
+            { threadId: "thread-claude-1", title: "Rev", project: "demo", state: claudeState, updatedAt: Date.now() },
+          ],
+          notifications: [],
+        }),
+      },
+      harnesses: {
+        describe: async (id) => ({ id, name: id === "codex" ? "Codex" : "Claude Code" }),
+      },
+      __dispatcherOptions: {
+        pollIntervalMs: 500,
+        idleStableMs: 50,
+        memberCooldownMs: 50,
+      },
+      handle: (method, fn) => {
+        handlers.set(method, fn);
+      },
+    });
+
+    const status = await handlers.get("status")();
+    const mcpUrl = status.mcp.url;
+    assert.ok(mcpUrl);
+
+    // 1. Claude already has task #1 in_progress; Leader creates #2 and #3 for busy Claude via MCP
+    const t1Res = await rpc(mcpUrl, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: {
+        name: "group_task_create",
+        arguments: {
+          threadId: "thread-codex-1",
+          title: "Current active audit",
+          assignee: "Claude Reviewer",
+          status: "in_progress",
+        },
+      },
+    });
+    assert.equal(t1Res.json.result.isError, false);
+
+    // Leader creates #2 with dispatch='auto' while Claude is BUSY -> safely parked in board queue!
+    const t2Res = await rpc(mcpUrl, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "group_task_create",
+        arguments: {
+          threadId: "thread-codex-1",
+          title: "Second audit queued while Claude works",
+          assignee: "Claude Reviewer",
+          priority: "high",
+          dispatch: "auto",
+          sourceMessageSeq: 5,
+        },
+      },
+    });
+    assert.equal(t2Res.json.result.isError, false);
+    const t2Struct = t2Res.json.result.structuredContent;
+    assert.equal(t2Struct.task.dispatchState, "queued");
+    assert.equal(t2Struct.task.queueReason, "member_busy");
+    assert.equal(t2Struct.dispatch.action, "queued");
+    assert.equal(mockHost.calls.filter((c) => c.url === "/v1/group/post").length, 0);
+    // Idle teammates are surfaced for optional reassignment
+    assert.ok(t2Struct.idleCandidates.some((m) => m.displayName === "Codex Lead"));
+
+    // Leader also creates #3 queued behind #2 (deps_pending)
+    const t3Res = await rpc(mcpUrl, {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: {
+        name: "group_task_create",
+        arguments: {
+          threadId: "thread-codex-1",
+          title: "Final verification after #2",
+          assignee: "Claude Reviewer",
+          blockedBy: ["#2"],
+          dispatch: "queue",
+        },
+      },
+    });
+    assert.equal(t3Res.json.result.structuredContent.task.dispatchState, "queued");
+    assert.equal(t3Res.json.result.structuredContent.task.queueReason, "deps_pending");
+
+    // group_room_context exposes Claude's ready queued task & room workload
+    const ctxForClaude = await rpc(mcpUrl, {
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: {
+        name: "group_room_context",
+        arguments: { roomTitle: "Architecture Squad", you: "Claude Reviewer" },
+      },
+    });
+    assert.equal(ctxForClaude.json.result.structuredContent.yourClaimableTasks.length, 1);
+    assert.equal(ctxForClaude.json.result.structuredContent.yourClaimableTasks[0].shortId, 2);
+    assert.equal(ctxForClaude.json.result.structuredContent.queuedTasks.length, 2);
+    assert.doesNotMatch(ctxForClaude.json.result.content[0].text, /@Codex|@Claude/i);
+
+    // 2. Path A: Claude finishes #1 via group_task_update(status='done') -> receives nextClaimableForActor (#2)!
+    const done1 = await rpc(mcpUrl, {
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/call",
+      params: {
+        name: "group_task_update",
+        arguments: {
+          threadId: "thread-claude-1",
+          task: "#1",
+          status: "done",
+        },
+      },
+    });
+    assert.equal(done1.json.result.isError, false);
+    assert.equal(done1.json.result.structuredContent.nextClaimableForActor.length, 1);
+    assert.equal(done1.json.result.structuredContent.nextClaimableForActor[0].shortId, 2);
+    assert.match(done1.json.result.content[0].text, /group_task_claim/);
+
+    // Claude atomically claims #2 without specifying task selector
+    const claimed2 = await rpc(mcpUrl, {
+      jsonrpc: "2.0",
+      id: 6,
+      method: "tools/call",
+      params: {
+        name: "group_task_claim",
+        arguments: {
+          threadId: "thread-claude-1",
+          progressNote: "Picked up from board queue",
+        },
+      },
+    });
+    assert.equal(claimed2.json.result.isError, false);
+    assert.equal(claimed2.json.result.structuredContent.claimed, true);
+    assert.equal(claimed2.json.result.structuredContent.task.shortId, 2);
+    assert.equal(claimed2.json.result.structuredContent.task.status, "in_progress");
+    assert.equal(claimed2.json.result.structuredContent.task.dispatchState, "claimed");
+
+    // 3. Path B: Claude completes #2 (unblocking #3) and finishes turn -> becomes IDLE!
+    // Auto-dispatcher detects Claude is stably idle & #3 deps ready -> auto-@dispatches #3 in Group Chat!
+    const done2 = await rpc(mcpUrl, {
+      jsonrpc: "2.0",
+      id: 7,
+      method: "tools/call",
+      params: {
+        name: "group_task_update",
+        arguments: {
+          threadId: "thread-claude-1",
+          task: "#2",
+          status: "done",
+        },
+      },
+    });
+    assert.equal(done2.json.result.structuredContent.newlyUnblocked[0]?.shortId, 3);
+
+    // While Claude is still running, sweep must NOT dispatch #3 yet
+    const sweepBusy = await handlers.get("dispatcher.sweep")();
+    assert.equal(sweepBusy.dispatched.length, 0);
+
+    // Now Claude becomes idle; wait past cache TTL (1.2s) + idleStableMs (50ms) and trigger sweep
+    claudeState = "idle";
+    await new Promise((r) => setTimeout(r, 1300));
+    await handlers.get("dispatcher.sweep")(); // records idleSince
+    await new Promise((r) => setTimeout(r, 80));
+    const sweepIdle = await handlers.get("dispatcher.sweep")();
+    assert.equal(sweepIdle.dispatched.length, 1);
+    assert.equal(sweepIdle.dispatched[0].shortId, 3);
+    assert.equal(sweepIdle.dispatched[0].memberId, CLAUDE_MEMBER_ID);
+
+    // Verify Group Chat message uses canonical mention link for Claude and NO leading '@' on leader Codex Lead
+    const postCalls = mockHost.calls.filter((c) => c.url === "/v1/group/post");
+    assert.equal(postCalls.length, 1);
+    assert.ok(postCalls[0].body.content.includes(`[@Claude Reviewer](group-member://${CLAUDE_MEMBER_ID})`));
+    assert.doesNotMatch(postCalls[0].body.content, /@Codex/i);
+    assert.deepEqual(postCalls[0].body.targetMemberIds, [CLAUDE_MEMBER_ID]);
+
+    // Subsequent sweeps must NOT duplicate dispatch
+    const sweepAgain = await handlers.get("dispatcher.sweep")();
+    assert.equal(sweepAgain.dispatched.length, 0);
+
+    // Overview exposes cross-room queued/dispatched tasks cleanly
+    const overview = await handlers.get("board.overview")();
+    assert.equal(overview.queuedTasks.length, 1);
+    assert.equal(overview.queuedTasks[0].shortId, 3);
+    assert.equal(overview.queuedTasks[0].dispatchState, "dispatched");
+
+    // Cancelling dispatch queue via MCP group_task_dispatch(mode='cancel')
+    const t4Res = await rpc(mcpUrl, {
+      jsonrpc: "2.0",
+      id: 8,
+      method: "tools/call",
+      params: {
+        name: "group_task_create",
+        arguments: {
+          threadId: "thread-codex-1",
+          title: "Manual queue then cancel",
+          assignee: "Claude Reviewer",
+          dispatch: "queue",
+        },
+      },
+    });
+    assert.equal(t4Res.json.result.structuredContent.task.dispatchState, "queued");
+    const cancel4 = await rpc(mcpUrl, {
+      jsonrpc: "2.0",
+      id: 9,
+      method: "tools/call",
+      params: {
+        name: "group_task_dispatch",
+        arguments: {
+          threadId: "thread-codex-1",
+          task: "#4",
+          mode: "cancel",
+        },
+      },
+    });
+    assert.equal(cancel4.json.result.structuredContent.action, "cancelled");
+    assert.equal(cancel4.json.result.structuredContent.task.dispatchState, "none");
+
+    // 4. Safety checks: autoDispatchOnIdle=false pauses auto-dispatch; waiting state queues as member_waiting
+    claudeState = "waiting";
+    await new Promise((r) => setTimeout(r, 1300));
+    const waitTask = await rpc(mcpUrl, {
+      jsonrpc: "2.0",
+      id: 10,
+      method: "tools/call",
+      params: {
+        name: "group_task_create",
+        arguments: {
+          threadId: "thread-codex-1",
+          title: "Queued while Claude waits approval",
+          assignee: "Claude Reviewer",
+          dispatch: "auto",
+        },
+      },
+    });
+    assert.equal(waitTask.json.result.structuredContent.task.dispatchState, "queued");
+    assert.equal(waitTask.json.result.structuredContent.task.queueReason, "member_waiting");
+
+    // Disable autoDispatchOnIdle without restarting MCP -> sweep skips dispatch & MCP shrinks back to 8 tools
+    const mcpStartedAt = (await handlers.get("status")()).mcp.startedAt;
+    const toggleOff = await handlers.get("settings.apply")({ autoDispatchOnIdle: false });
+    assert.equal(toggleOff.settings.autoDispatchOnIdle, false);
+    assert.equal(toggleOff.mcp.startedAt, mcpStartedAt);
+    const toolsWhenOff = await rpc(mcpUrl, { jsonrpc: "2.0", id: 101, method: "tools/list" });
+    assert.equal(toolsWhenOff.json.result.tools.length, 8);
+    claudeState = "idle";
+    await new Promise((r) => setTimeout(r, 1300));
+    const skippedSweep = await handlers.get("dispatcher.sweep")();
+    assert.equal(skippedSweep.dispatched.length, 0);
+
+    // Dedup guard: if a chat message posted after queuedAt already @mentioned Claude with #5,
+    // re-enabling autoDispatchOnIdle marks it dispatched WITHOUT posting a duplicate chat message!
+    const dedupMsg = {
+      roomId: ROOM_ID,
+      seq: 20,
+      messageId: "m-20",
+      senderType: "agent",
+      senderName: "Codex Lead",
+      content: `[@Claude Reviewer](group-member://${CLAUDE_MEMBER_ID}) please handle #5 now`,
+      mentionedMemberIds: [CLAUDE_MEMBER_ID],
+      hopCount: 1,
+      createdAt: new Date(Date.now() + 2_000).toISOString(),
+    };
+    const msgFile = path.join(hostDataDir, "mapping-store", "groups", `${ROOM_ID}.messages.jsonl`);
+    const existingMsgs = await readFile(msgFile, "utf8");
+    await writeFile(msgFile, `${existingMsgs}${JSON.stringify(dedupMsg)}\n`, "utf8");
+
+    await handlers.get("settings.apply")({ autoDispatchOnIdle: true });
+    const toolsWhenOnAgain = await rpc(mcpUrl, { jsonrpc: "2.0", id: 102, method: "tools/list" });
+    assert.equal(toolsWhenOnAgain.json.result.tools.length, 10);
+    await handlers.get("dispatcher.sweep")();
+    await new Promise((r) => setTimeout(r, 80));
+    const postCountBefore = mockHost.calls.filter((c) => c.url === "/v1/group/post").length;
+    const dedupSweep = await handlers.get("dispatcher.sweep")();
+    const postCountAfter = mockHost.calls.filter((c) => c.url === "/v1/group/post").length;
+    assert.equal(dedupSweep.dispatched.length, 0);
+    assert.equal(postCountAfter, postCountBefore);
+    const boardAfterDedup = await handlers.get("board.get")({ scopeId: ROOM_ID });
+    const t5 = boardAfterDedup.board.tasks.find((t) => t.shortId === 5);
+    assert.equal(t5.dispatchState, "dispatched");
+    assert.equal(t5.dispatchMessageSeq, 20);
   } finally {
     await dispose?.();
     await mockHost.close();

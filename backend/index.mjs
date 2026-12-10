@@ -1,11 +1,15 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { HostGroupBridge } from "./host-bridge.mjs";
-import { McpTaskServer, MCP_TOOL_DEFINITIONS } from "./mcp-server.mjs";
 import {
-  findGroupRoomByThreadId,
+  buildDispatchChatMessage,
+  GroupTaskDispatcher,
+  listIdleCandidates,
+} from "./dispatcher.mjs";
+import { HostGroupBridge } from "./host-bridge.mjs";
+import { getMcpToolDefinitions, McpTaskServer } from "./mcp-server.mjs";
+import {
+  findGroupRoomBySessionRef,
   formatMemberLabel,
-  formatMemberMentionLink,
   getGroupRoom,
   getRoomLeader,
   listGroupRooms,
@@ -29,6 +33,7 @@ const DEFAULT_SETTINGS = {
   mcpToken: "",
   pollIntervalSec: 2,
   defaultAssignLeader: true,
+  autoDispatchOnIdle: false,
 };
 
 function normalizeSettings(raw) {
@@ -49,7 +54,18 @@ function normalizeSettings(raw) {
     typeof input.defaultAssignLeader === "boolean"
       ? input.defaultAssignLeader
       : DEFAULT_SETTINGS.defaultAssignLeader;
-  return { mcpEnabled, mcpPort, mcpToken, pollIntervalSec, defaultAssignLeader };
+  const autoDispatchOnIdle =
+    typeof input.autoDispatchOnIdle === "boolean"
+      ? input.autoDispatchOnIdle
+      : DEFAULT_SETTINGS.autoDispatchOnIdle;
+  return {
+    mcpEnabled,
+    mcpPort,
+    mcpToken,
+    pollIntervalSec,
+    defaultAssignLeader,
+    autoDispatchOnIdle,
+  };
 }
 
 function settingsEqual(a, b) {
@@ -58,7 +74,8 @@ function settingsEqual(a, b) {
     a.mcpPort === b.mcpPort &&
     a.mcpToken === b.mcpToken &&
     a.pollIntervalSec === b.pollIntervalSec &&
-    a.defaultAssignLeader === b.defaultAssignLeader
+    a.defaultAssignLeader === b.defaultAssignLeader &&
+    a.autoDispatchOnIdle === b.autoDispatchOnIdle
   );
 }
 
@@ -66,23 +83,56 @@ function mcpSettingsChanged(a, b) {
   return a.mcpEnabled !== b.mcpEnabled || a.mcpPort !== b.mcpPort || a.mcpToken !== b.mcpToken;
 }
 
-function buildProtocolBlock({ room, locale }) {
+function buildProtocolBlock({ room, locale, autoCollabEnabled = false }) {
   const isZh = typeof locale === "string" && locale.toLowerCase().startsWith("zh");
   const roomId = room?.roomId || "<roomId>";
   const leader = room ? getRoomLeader(room) : null;
   const leaderName = leader ? formatMemberLabel(leader) : null;
 
-  if (isZh) {
+  if (!autoCollabEnabled) {
+    if (isZh) {
+      const lines = [
+        `## 群任务协同规范${room?.title ? `（${room.title}）` : ""}`,
+        `- 本群已启用 \`group-task-board\` 本地 MCP 任务看板（\`roomId\`: \`${roomId}\`，当前为人工协作模式）。`,
+        `- 开始行动前优先调用 \`group_room_context\` / \`group_task_list\` 确认任务分工与队友忙闲态；更新进展、优先级、前置依赖（\`blockedBy\`）、阻塞卡点与交付产物路径（\`addArtifacts\`）请写入看板，避免在群消息刷屏。`,
+        `- 在状态汇报或引用看板时**禁止**在队友名字前加 \`@\`，仅在需要下一步行动时才 \`@Name\`；若只需更新看板而无需发言，直接输出 \`[[NO_REPLY]]\`。`,
+        `- 需要人类拍板或验收时设置 \`needsHuman: true\`。`,
+      ];
+      if (leaderName) {
+        lines.push(
+          `- 当前为 **领队模式**（领队：${leaderName}）：由领队统一拆解与 \`@\` 调度成员，其余成员完成后更新看板并仅向领队 ${leaderName} 汇报，勿私自 \`@\` 其他队友。`,
+        );
+      }
+      return lines.join("\n");
+    }
+
     const lines = [
-      `## 群任务协同规范${room?.title ? `（${room.title}）` : ""}`,
-      `- 本群已启用 \`group-task-board\` 本地 MCP 任务看板（\`roomId\`: \`${roomId}\`）。`,
-      `- 开始行动前优先调用 \`group_room_context\` / \`group_task_list\` 确认任务分工与队友忙闲态；更新进展、优先级、前置依赖（\`blockedBy\`）、阻塞卡点与交付产物路径（\`addArtifacts\`）请写入看板，避免在群消息刷屏。`,
-      `- 在状态汇报或引用看板时**禁止**在队友名字前加 \`@\`，仅在需要下一步行动时才 \`@Name\`；若只需更新看板而无需发言，直接输出 \`[[NO_REPLY]]\`。`,
-      `- 需要人类拍板或验收时设置 \`needsHuman: true\`。`,
+      `## Group Task Board Protocol${room?.title ? ` (${room.title})` : ""}`,
+      `- This room uses the local \`group-task-board\` MCP server (\`roomId\`: \`${roomId}\`, manual collaboration mode).`,
+      `- Call \`group_room_context\` / \`group_task_list\` before claiming work; keep ownership, priority, \`blockedBy\` dependencies, blockers, and deliverable paths (\`addArtifacts\`) on the board instead of posting long logs in chat.`,
+      `- Omit leading \`@\` before teammate names in status summaries or board quotes; write \`@Name\` only when waking the next actor, and output \`[[NO_REPLY]]\` when a board update needs no chat reply.`,
+      `- Set \`needsHuman: true\` whenever human approval or decision is needed.`,
     ];
     if (leaderName) {
       lines.push(
-        `- 当前为 **领队模式**（领队：${leaderName}）：由领队统一拆解与 \`@\` 调度成员，其余成员完成后更新看板并仅向领队 ${leaderName} 汇报，勿私自 \`@\` 其他队友。`,
+        `- **Leader Mode** is active (Leader: ${leaderName}): the leader breaks down and assigns work; non-leader members update the board and only @mention ${leaderName} for handoff.`,
+      );
+    }
+    return lines.join("\n");
+  }
+
+  if (isZh) {
+    const lines = [
+      `## 群任务协同规范${room?.title ? `（${room.title}）` : ""}`,
+      `- 本群已启用 \`group-task-board\` 本地 MCP 任务看板（\`roomId\`: \`${roomId}\`，已开启自动派发协作模式）。`,
+      `- 行动前先调 \`group_room_context\` 确认分工、队友忙闲态与名下待认领任务；开工用 \`group_task_claim\` 原子认领，进展/依赖（\`blockedBy\`）/产物（\`addArtifacts\`）写入看板。`,
+      `- 若目标成员正在运行中无法立即认领，**不要硬 \`@\` 打断**：用 \`group_task_create(..., dispatch: "queue")\` 或 \`group_task_dispatch(mode: "auto")\` 挂入看板排队，成员空闲后将自动 \`@\` 派发认领（或改派空闲队友）。`,
+      `- 完成任务调 \`group_task_update(status: "done")\` 后，请留意返回的 \`nextClaimableForActor\` 挂起任务，可顺手认领或向领队确认。`,
+      `- 状态汇报或引用看板时**禁止**在队友名前加 \`@\`，仅在需唤醒下一步行动时才 \`@Name\`；仅更新看板无需发言时输出 \`[[NO_REPLY]]\`；需人类拍板设 \`needsHuman: true\`。`,
+    ];
+    if (leaderName) {
+      lines.push(
+        `- **领队模式**（领队：${leaderName}）：由领队统一拆解与调度（忙则挂看板排队，闲则派发）；非领队成员完成后更新看板并仅向领队 ${leaderName} 汇报，勿私自 \`@\` 其他队友。`,
       );
     }
     return lines.join("\n");
@@ -90,54 +140,47 @@ function buildProtocolBlock({ room, locale }) {
 
   const lines = [
     `## Group Task Board Protocol${room?.title ? ` (${room.title})` : ""}`,
-    `- This room uses the local \`group-task-board\` MCP server (\`roomId\`: \`${roomId}\`).`,
-    `- Call \`group_room_context\` / \`group_task_list\` before claiming work; keep ownership, priority, \`blockedBy\` dependencies, blockers, and deliverable paths (\`addArtifacts\`) on the board instead of posting long logs in chat.`,
-    `- Omit leading \`@\` before teammate names in status summaries or board quotes; write \`@Name\` only when waking the next actor, and output \`[[NO_REPLY]]\` when a board update needs no chat reply.`,
-    `- Set \`needsHuman: true\` whenever human approval or decision is needed.`,
+    `- This room uses the local \`group-task-board\` MCP server (\`roomId\`: \`${roomId}\`, auto-dispatch collaboration mode ON).`,
+    `- Call \`group_room_context\` before acting to inspect workload and your ready tasks; use \`group_task_claim\` to atomically claim work, and track \`blockedBy\` dependencies, blockers, and \`addArtifacts\` on the board.`,
+    `- When a teammate is currently working/waiting and cannot claim immediately, do **not** interrupt them with blind \`@\`: use \`group_task_create(..., dispatch: "queue")\` or \`group_task_dispatch(mode: "auto")\` to park the task on the board for automatic \`@\` dispatch once idle (or reassign to an idle teammate).`,
+    `- After marking a task done via \`group_task_update(status: "done")\`, check \`nextClaimableForActor\` for queued follow-up tasks assigned to you.`,
+    `- Never add leading \`@\` before teammate names in summaries or quotes; write \`@Name\` only when waking the next actor, emit \`[[NO_REPLY]]\` when no chat reply is needed, and set \`needsHuman: true\` when human input is required.`,
   ];
   if (leaderName) {
     lines.push(
-      `- **Leader Mode** is active (Leader: ${leaderName}): the leader breaks down and assigns work; non-leader members update the board and only @mention ${leaderName} for handoff.`,
+      `- **Leader Mode** (Leader: ${leaderName}): the leader breaks down and dispatches/queues work; non-leader members update the board and only @mention ${leaderName} for handoff.`,
     );
   }
   return lines.join("\n");
-}
-
-function buildDirectFollowUpMessage({ task, targetMember, room, locale, customMessage }) {
-  const isZh = typeof locale === "string" && locale.toLowerCase().startsWith("zh");
-  const mentionPrefix = targetMember ? `${formatMemberMentionLink(targetMember)} ` : "";
-  if (typeof customMessage === "string" && customMessage.trim()) {
-    return `${mentionPrefix}${customMessage.trim()}`;
-  }
-  const leader = room ? getRoomLeader(room) : null;
-  const noteHint = task.progressNote ? (isZh ? `（当前备注：${task.progressNote}）` : ` (Note: ${task.progressNote})`) : "";
-  if (isZh) {
-    const tail =
-      leader && targetMember && targetMember.memberId !== leader.memberId
-        ? `完成后请更新任务看板并向领队 ${leader.displayName} 汇报。`
-        : leader && targetMember && targetMember.memberId === leader.memberId
-          ? "请统筹拆解/推进，并在任务看板同步最新状态。"
-          : "完成后请同步更新任务看板状态。";
-    return `${mentionPrefix}请跟进任务 #${task.shortId}「${task.title}」${noteHint}，${tail}`;
-  }
-  const tail =
-    leader && targetMember && targetMember.memberId !== leader.memberId
-      ? `Please update the task board and report back to leader ${leader.displayName} when done.`
-      : leader && targetMember && targetMember.memberId === leader.memberId
-        ? "Please coordinate/dispatch as room leader and update the task board."
-        : "Please update the task board when done.";
-  return `${mentionPrefix}Please follow up on task #${task.shortId} "${task.title}"${noteHint}. ${tail}`;
 }
 
 export async function activate(ctx) {
   const hostDataDir = resolveHostDataDir(ctx.dataDir);
   const store = new TaskBoardStore(ctx.dataDir);
   const bridge = new HostGroupBridge({ hostDataDir, ctx });
-  const mcp = new McpTaskServer({ store, hostDataDir, bridge });
   const stdioBridgePath = path.join(ctx.dataDir, "mcp-stdio-bridge.mjs");
   const runtimeInfoPath = path.join(ctx.dataDir, "mcp-runtime.json");
 
   let settings = DEFAULT_SETTINGS;
+  let lastUiLocale = "zh-CN";
+
+  const dispatcher = new GroupTaskDispatcher({
+    store,
+    hostDataDir,
+    bridge,
+    getAutoDispatchEnabled: () => settings.autoDispatchOnIdle,
+    getDefaultLocale: () => lastUiLocale,
+    ...(ctx.__dispatcherOptions && typeof ctx.__dispatcherOptions === "object"
+      ? ctx.__dispatcherOptions
+      : {}),
+  });
+  const mcp = new McpTaskServer({
+    store,
+    hostDataDir,
+    bridge,
+    dispatcher,
+    isAutoCollabEnabled: () => settings.autoDispatchOnIdle === true,
+  });
 
   async function writeRuntimeArtifacts() {
     try {
@@ -168,7 +211,9 @@ export async function activate(ctx) {
   async function applyMcpConfig(nextSettings, { force = false } = {}) {
     const prev = settings;
     const next = normalizeSettings(nextSettings);
+    const modeChanged = prev.autoDispatchOnIdle !== next.autoDispatchOnIdle;
     settings = next;
+    void dispatcher.syncWatcher().catch(() => undefined);
     const statusBefore = mcp.getStatus();
     const needsMcpRestart =
       force ||
@@ -176,6 +221,9 @@ export async function activate(ctx) {
       (next.mcpEnabled && !statusBefore.running) ||
       (!next.mcpEnabled && statusBefore.running);
     if (!needsMcpRestart) {
+      if (modeChanged && statusBefore.running) {
+        mcp.notifyToolsChanged();
+      }
       return;
     }
     if (next.mcpEnabled) {
@@ -249,15 +297,20 @@ export async function activate(ctx) {
       hostDataDir,
       stdioBridgePath,
       bridge: bridgeStatus,
+      dispatcher: dispatcher.getStatus(),
       settings: {
         mcpEnabled: settings.mcpEnabled,
         mcpPort: settings.mcpPort,
         hasToken: Boolean(settings.mcpToken),
         pollIntervalSec: settings.pollIntervalSec,
         defaultAssignLeader: settings.defaultAssignLeader,
+        autoDispatchOnIdle: settings.autoDispatchOnIdle,
       },
       mcp: mcp.getStatus(),
-      tools: MCP_TOOL_DEFINITIONS.map((t) => ({ name: t.name, description: t.description })),
+      tools: getMcpToolDefinitions(settings.autoDispatchOnIdle).map((t) => ({
+        name: t.name,
+        description: t.description,
+      })),
       totals: {
         rooms: rooms.length,
         open: totalOpen,
@@ -271,20 +324,20 @@ export async function activate(ctx) {
     return toJsonSafe({ rooms, mcp: mcp.getStatus(), bridge: bridgeStatus });
   });
 
-  /** Lightweight helper letting the right-sidebar view map a sessionId -> owning group scope without reloading everything. */
+  /** Lightweight helper letting the right-sidebar view map a sessionId/roomRef -> owning group scope without reloading everything. */
   ctx.handle("session.scope", async (rawParams) => {
     const params = rawParams && typeof rawParams === "object" ? rawParams : {};
     const sessionId = typeof params.sessionId === "string" ? params.sessionId.trim() : "";
     if (!sessionId) {
       return toJsonSafe({ mode: "none", scopeId: null, roomId: null, memberId: null });
     }
-    const found = await findGroupRoomByThreadId(hostDataDir, sessionId);
+    const found = await findGroupRoomBySessionRef(hostDataDir, sessionId);
     if (found) {
       return toJsonSafe({
         mode: "group",
         scopeId: found.room.roomId,
         roomId: found.room.roomId,
-        memberId: found.member.memberId,
+        memberId: found.member?.memberId ?? null,
       });
     }
     return toJsonSafe({
@@ -299,12 +352,15 @@ export async function activate(ctx) {
     const params = rawParams && typeof rawParams === "object" ? rawParams : {};
     const sessionId = typeof params.sessionId === "string" ? params.sessionId.trim() : "";
     const explicitScopeId = typeof params.scopeId === "string" ? params.scopeId.trim() : "";
+    if (typeof params.locale === "string" && params.locale.trim()) {
+      lastUiLocale = params.locale.trim();
+    }
     const [rooms, bridgeStatus] = await Promise.all([buildRoomSummaries(), bridge.getBridgeStatus()]);
 
     let sessionRoomId = null;
     let sessionMember = null;
     if (sessionId) {
-      const found = await findGroupRoomByThreadId(hostDataDir, sessionId);
+      const found = await findGroupRoomBySessionRef(hostDataDir, sessionId);
       if (found) {
         sessionRoomId = found.room.roomId;
         sessionMember = found.member;
@@ -370,8 +426,10 @@ export async function activate(ctx) {
       rooms,
       mcp: mcp.getStatus(),
       bridge: bridgeStatus,
+      dispatcher: dispatcher.getStatus(),
       pollIntervalSec: settings.pollIntervalSec,
       defaultAssignLeader: settings.defaultAssignLeader,
+      autoDispatchOnIdle: settings.autoDispatchOnIdle,
       stdioBridgePath,
     });
   });
@@ -410,6 +468,7 @@ export async function activate(ctx) {
     const allBoards = await store.listAllBoards();
     const needsHumanTasks = [];
     const activeTasks = [];
+    const queuedTasks = [];
 
     for (const board of allBoards) {
       const room = roomById.get(board.scopeId) ?? null;
@@ -431,33 +490,52 @@ export async function activate(ctx) {
           roomRelayPaused: room?.relayPaused ?? false,
           assigneeDisplayName: member ? member.displayName : stripLeadingAt(task.assignee ?? "") || null,
           assigneeRuntimeState: member?.runtimeState ?? "idle",
+          assigneeStatus: member?.status ?? null,
           assigneeThreadId: member?.threadId ?? null,
         };
         if (task.needsHuman) needsHumanTasks.push(enriched);
         if (task.status === "in_progress" || task.status === "blocked") {
           activeTasks.push(enriched);
         }
+        if (
+          task.status === "todo" &&
+          (task.dispatchState === "queued" || task.dispatchState === "dispatched")
+        ) {
+          queuedTasks.push(enriched);
+        }
       }
     }
 
     needsHumanTasks.sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0));
     activeTasks.sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0));
+    queuedTasks.sort((a, b) => {
+      const qa = a.dispatchState === "queued" ? 0 : 1;
+      const qb = b.dispatchState === "queued" ? 0 : 1;
+      if (qa !== qb) return qa - qb;
+      return (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0);
+    });
 
     return toJsonSafe({
       rooms,
       needsHumanTasks,
       activeTasks,
+      queuedTasks,
       mcp: mcp.getStatus(),
       bridge: bridgeStatus,
+      dispatcher: dispatcher.getStatus(),
       settings: {
         mcpEnabled: settings.mcpEnabled,
         mcpPort: settings.mcpPort,
         hasToken: Boolean(settings.mcpToken),
         pollIntervalSec: settings.pollIntervalSec,
         defaultAssignLeader: settings.defaultAssignLeader,
+        autoDispatchOnIdle: settings.autoDispatchOnIdle,
       },
       stdioBridgePath,
-      tools: MCP_TOOL_DEFINITIONS.map((t) => ({ name: t.name, description: t.description })),
+      tools: getMcpToolDefinitions(settings.autoDispatchOnIdle).map((t) => ({
+        name: t.name,
+        description: t.description,
+      })),
     });
   });
 
@@ -465,6 +543,9 @@ export async function activate(ctx) {
     const params = rawParams && typeof rawParams === "object" ? rawParams : {};
     const scopeId = typeof params.scopeId === "string" ? params.scopeId.trim() : "";
     if (!scopeId) throw new Error("scopeId is required");
+    if (typeof params.locale === "string" && params.locale.trim()) {
+      lastUiLocale = params.locale.trim();
+    }
     const room = await bridge.enrichRoom(await getGroupRoom(hostDataDir, scopeId));
     const resolvedMember =
       typeof params.assignee === "string" ? resolveMemberRef(room, params.assignee) : null;
@@ -473,51 +554,73 @@ export async function activate(ctx) {
       : typeof params.assignee === "string" && stripLeadingAt(params.assignee)
         ? stripLeadingAt(params.assignee)
         : null;
-    const { board, task } = await store.createTask(scopeId, {
+    const actor = typeof params.actor === "string" && params.actor.trim() ? params.actor.trim() : "human";
+    const created = await store.createTask(scopeId, {
       title: params.title,
       status: params.status,
       priority: params.priority,
       blockedBy: params.blockedBy,
       assignee,
       assigneeMemberId: resolvedMember?.memberId ?? null,
-      actor: typeof params.actor === "string" && params.actor.trim() ? params.actor.trim() : "human",
+      actor,
       needsHuman: params.needsHuman === true,
       progressNote: params.progressNote,
       detail: params.detail,
       artifacts: params.artifacts,
       sourceMessageSeq: params.sourceMessageSeq,
+      dispatchMessage: params.dispatchMessage,
     });
+    let board = created.board;
+    let task = created.task;
     let dispatchResult = null;
-    if (params.notifyGroup === true && room) {
-      const dispatchTarget =
-        (resolvedMember && resolvedMember.status !== "removed" ? resolvedMember : null) ??
-        getRoomLeader(room);
+    const requestedDispatchMode =
+      params.dispatchMode === "auto" ||
+      params.dispatchMode === "queue" ||
+      params.dispatchMode === "now"
+        ? params.dispatchMode
+        : params.notifyGroup === true
+          ? "auto"
+          : "none";
+
+    if (settings.autoDispatchOnIdle && requestedDispatchMode !== "none" && room) {
       try {
-        const content = buildDirectFollowUpMessage({
-          task,
-          targetMember: dispatchTarget,
-          room,
+        const res = await dispatcher.dispatchTask({
+          scopeId,
+          taskSelector: task.id,
+          mode: requestedDispatchMode,
+          message: params.dispatchMessage,
+          actor,
           locale: params.locale,
+          allowLeaderFallback: true,
         });
-        const posted = await bridge.postGroupMessage({
-          roomId: room.roomId,
-          content,
-          targetMemberIds: dispatchTarget ? [dispatchTarget.memberId] : undefined,
-          replyToSeq: task.sourceMessageSeq ?? undefined,
-          notice: false,
-        });
+        board = res.board;
+        task = res.task;
         dispatchResult = {
-          sent: true,
-          seq: posted?.message?.seq ?? null,
-          targetName: dispatchTarget ? dispatchTarget.displayName : null,
-          targetMuted: dispatchTarget ? dispatchTarget.status === "muted" : false,
+          action: res.action,
+          sent: res.sent,
+          queued: res.queued,
+          queueReason: res.queueReason,
+          seq: res.seq,
+          targetName: res.targetName,
+          targetMuted: res.targetMuted,
+          targetBusy: res.targetBusy,
+          idleCandidates: res.idleCandidates,
         };
       } catch (error) {
         dispatchResult = {
+          action: "error",
           sent: false,
+          queued: false,
           error: error instanceof Error ? error.message : String(error),
         };
       }
+    } else if (!settings.autoDispatchOnIdle && requestedDispatchMode !== "none") {
+      dispatchResult = {
+        action: "disabled",
+        sent: false,
+        queued: false,
+        disabled: true,
+      };
     }
     const sourceMessages = await loadSourceMessagesMap(room, board.tasks);
     return toJsonSafe({
@@ -553,6 +656,12 @@ export async function activate(ctx) {
       params.taskId ?? params.task,
       patch,
     );
+    if (changed && settings.autoDispatchOnIdle) {
+      void dispatcher.syncWatcher().catch(() => undefined);
+      if (newlyUnblocked.some((u) => u.dispatchState === "queued")) {
+        void dispatcher.sweepOnce().catch(() => undefined);
+      }
+    }
     const sourceMessages = await loadSourceMessagesMap(room, board.tasks);
     return toJsonSafe({
       scopeId,
@@ -566,12 +675,122 @@ export async function activate(ctx) {
     });
   });
 
+  /** Smart dispatch / queue / cancel-queue RPC for UI cards, detail view, and cross-room overview. */
+  ctx.handle("task.dispatch", async (rawParams) => {
+    const params = rawParams && typeof rawParams === "object" ? rawParams : {};
+    const scopeId = typeof params.scopeId === "string" ? params.scopeId.trim() : "";
+    if (!scopeId) throw new Error("scopeId is required");
+    if (typeof params.locale === "string" && params.locale.trim()) {
+      lastUiLocale = params.locale.trim();
+    }
+    const mode =
+      params.mode === "queue" || params.mode === "now" || params.mode === "cancel"
+        ? params.mode
+        : "auto";
+    if (!settings.autoDispatchOnIdle && mode !== "cancel") {
+      throw new Error(
+        "Auto-dispatch collaboration mode is currently off (manual collaboration mode). Enable it from the task board toggle first.",
+      );
+    }
+    const res = await dispatcher.dispatchTask({
+      scopeId,
+      taskSelector: params.taskId ?? params.task,
+      assignee: params.assignee,
+      mode,
+      message: params.message,
+      actor: typeof params.actor === "string" && params.actor.trim() ? params.actor.trim() : "human",
+      locale: params.locale,
+      targetMode: params.targetMode ?? null,
+      targetMemberId: params.targetMemberId ?? null,
+      allowLeaderFallback: mode !== "queue",
+    });
+    const sourceMessages = await loadSourceMessagesMap(res.room, res.board.tasks);
+    return toJsonSafe({
+      scopeId,
+      action: res.action,
+      sent: res.sent,
+      queued: res.queued,
+      queueReason: res.queueReason,
+      seq: res.seq,
+      targetName: res.targetName,
+      targetMemberId: res.targetMemberId,
+      targetBusy: res.targetBusy,
+      targetMuted: res.targetMuted,
+      idleCandidates: res.idleCandidates,
+      board: res.board,
+      task: res.task,
+      counts: summarizeBoardCounts(res.board.tasks),
+      brief: formatBoardMarkdownBrief(res.board, res.room),
+      sourceMessages,
+    });
+  });
+
+  /** Atomic task claim RPC (can also be triggered from UI quick-claim). */
+  ctx.handle("task.claim", async (rawParams) => {
+    if (!settings.autoDispatchOnIdle) {
+      throw new Error(
+        "Auto-dispatch collaboration mode is currently off (manual collaboration mode). Enable it from the task board toggle first.",
+      );
+    }
+    const params = rawParams && typeof rawParams === "object" ? rawParams : {};
+    const scopeId = typeof params.scopeId === "string" ? params.scopeId.trim() : "";
+    if (!scopeId) throw new Error("scopeId is required");
+    const room = await bridge.enrichRoom(await getGroupRoom(hostDataDir, scopeId));
+    const claimerRef =
+      typeof params.claimer === "string" && params.claimer.trim()
+        ? params.claimer.trim()
+        : typeof params.actor === "string" && params.actor.trim()
+          ? params.actor.trim()
+          : "human";
+    const claimerMember = room ? resolveMemberRef(room, claimerRef) : null;
+    const result = await store.claimTask(scopeId, {
+      selector: params.taskId ?? params.task,
+      claimerName: claimerMember ? formatMemberLabel(claimerMember) : claimerRef,
+      claimerMemberId: claimerMember?.memberId ?? null,
+      claimerMember,
+      room,
+      allowUnassigned: params.allowUnassigned === true,
+      force: params.force === true,
+      progressNote: params.progressNote,
+    });
+    void dispatcher.syncWatcher().catch(() => undefined);
+    const sourceMessages = await loadSourceMessagesMap(room, result.board.tasks);
+    return toJsonSafe({
+      scopeId,
+      claimed: result.claimed,
+      alreadyClaimed: result.alreadyClaimed,
+      board: result.board,
+      task: result.task,
+      counts: summarizeBoardCounts(result.board.tasks),
+      brief: formatBoardMarkdownBrief(result.board, room),
+      sourceMessages,
+    });
+  });
+
+  /** Trigger an immediate auto-dispatch sweep (useful for UI button or testing). */
+  ctx.handle("dispatcher.sweep", async () => {
+    if (!settings.autoDispatchOnIdle) {
+      return toJsonSafe({
+        dispatched: [],
+        scannedBoards: 0,
+        disabled: true,
+        dispatcher: dispatcher.getStatus(),
+      });
+    }
+    const res = await dispatcher.sweepOnce();
+    return toJsonSafe({
+      ...res,
+      dispatcher: dispatcher.getStatus(),
+    });
+  });
+
   ctx.handle("task.delete", async (rawParams) => {
     const params = rawParams && typeof rawParams === "object" ? rawParams : {};
     const scopeId = typeof params.scopeId === "string" ? params.scopeId.trim() : "";
     if (!scopeId) throw new Error("scopeId is required");
     const room = await bridge.enrichRoom(await getGroupRoom(hostDataDir, scopeId));
     const { board, deleted } = await store.deleteTask(scopeId, params.taskId ?? params.task);
+    void dispatcher.syncWatcher().catch(() => undefined);
     const sourceMessages = await loadSourceMessagesMap(room, board.tasks);
     return toJsonSafe({
       scopeId,
@@ -605,19 +824,60 @@ export async function activate(ctx) {
     const params = rawParams && typeof rawParams === "object" ? rawParams : {};
     const scopeId = typeof params.scopeId === "string" ? params.scopeId.trim() : "";
     if (!scopeId) throw new Error("scopeId is required");
-    const room = await getGroupRoom(hostDataDir, scopeId);
-    if (!room) throw new Error("Direct follow-up is only available for local Group Chat rooms.");
+    if (typeof params.locale === "string" && params.locale.trim()) {
+      lastUiLocale = params.locale.trim();
+    }
+    const rawRoom = await getGroupRoom(hostDataDir, scopeId);
+    if (!rawRoom) throw new Error("Direct follow-up is only available for local Group Chat rooms.");
+    const room = await bridge.enrichRoom(rawRoom);
     const found = await store.getTask(scopeId, params.taskId ?? params.task);
     if (!found) throw new Error("Task not found");
+
+    const mode = params.mode === "auto" || params.mode === "queue" ? params.mode : "now";
+    if (mode !== "now") {
+      if (!settings.autoDispatchOnIdle) {
+        throw new Error(
+          "Auto-dispatch collaboration mode is currently off (manual collaboration mode). Enable it from the task board toggle first.",
+        );
+      }
+      const res = await dispatcher.dispatchTask({
+        scopeId,
+        taskSelector: found.task.id,
+        mode,
+        message: params.message,
+        actor: "human",
+        locale: params.locale,
+        targetMode: params.targetMode ?? null,
+        targetMemberId: params.targetMemberId ?? null,
+        allowLeaderFallback: true,
+      });
+      return toJsonSafe({
+        roomId: room.roomId,
+        action: res.action,
+        queued: res.queued,
+        queueReason: res.queueReason,
+        seq: res.seq,
+        targetName: res.targetName,
+        targetMuted: res.targetMuted,
+        targetBusy: res.targetBusy,
+        awakenedCount: res.awakenedCount ?? 0,
+        board: res.board,
+        task: res.task,
+        counts: summarizeBoardCounts(res.board.tasks),
+        brief: formatBoardMarkdownBrief(res.board, room),
+        idleCandidates: res.idleCandidates,
+      });
+    }
 
     let targetMember = null;
     if (params.targetMode === "leader") {
       targetMember = getRoomLeader(room);
     }
     if (!targetMember && typeof params.targetMemberId === "string" && params.targetMemberId.trim()) {
-      targetMember = room.members.find(
-        (m) => m.memberId === params.targetMemberId.trim() && m.status !== "removed",
-      ) ?? null;
+      targetMember =
+        room.members.find(
+          (m) => m.memberId === params.targetMemberId.trim() && m.status !== "removed",
+        ) ?? null;
     }
     if (!targetMember && found.task.assigneeMemberId) {
       targetMember =
@@ -634,12 +894,14 @@ export async function activate(ctx) {
       targetMember = getRoomLeader(room);
     }
 
-    const content = buildDirectFollowUpMessage({
+    const content = buildDispatchChatMessage({
       task: found.task,
       targetMember,
       room,
       locale: params.locale,
       customMessage: params.message,
+      isAutoDispatch: false,
+      includeClaimInstruction: settings.autoDispatchOnIdle === true,
     });
     const result = await bridge.postGroupMessage({
       roomId: room.roomId,
@@ -648,12 +910,36 @@ export async function activate(ctx) {
       replyToSeq: found.task.sourceMessageSeq ?? undefined,
       notice: false,
     });
+    const seq = result?.message?.seq ?? null;
+    let updatedBoard = found.board;
+    if (
+      settings.autoDispatchOnIdle &&
+      found.task.status === "todo" &&
+      params.targetMode !== "leader"
+    ) {
+      const recorded = await store.updateTask(scopeId, found.task.id, {
+        dispatchState: "dispatched",
+        recordDispatch: true,
+        dispatchMessageSeq: seq ?? undefined,
+        actor: "human",
+      });
+      updatedBoard = recorded.board;
+      void dispatcher.syncWatcher().catch(() => undefined);
+    }
     return toJsonSafe({
       roomId: room.roomId,
-      seq: result?.message?.seq ?? null,
+      action: "dispatched",
+      queued: false,
+      seq,
       targetName: targetMember ? targetMember.displayName : null,
       targetMuted: targetMember ? targetMember.status === "muted" : false,
+      targetBusy:
+        targetMember?.runtimeState === "running" || targetMember?.runtimeState === "waiting",
       awakenedCount: Array.isArray(result?.awakenedMemberIds) ? result.awakenedMemberIds.length : 0,
+      board: updatedBoard,
+      counts: summarizeBoardCounts(updatedBoard.tasks),
+      brief: formatBoardMarkdownBrief(updatedBoard, room),
+      idleCandidates: listIdleCandidates(room, targetMember?.memberId ?? null),
     });
   });
 
@@ -689,7 +975,11 @@ export async function activate(ctx) {
     if (!scopeId) throw new Error("scopeId is required");
     const room = await getGroupRoom(hostDataDir, scopeId);
     if (!room) throw new Error("Shared room memory sync is only available for local Group Chat rooms.");
-    const protocolBlock = buildProtocolBlock({ room, locale: params.locale });
+    const protocolBlock = buildProtocolBlock({
+      room,
+      locale: params.locale,
+      autoCollabEnabled: settings.autoDispatchOnIdle === true,
+    });
     const result = await bridge.syncMemoryProtocol({
       roomId: room.roomId,
       protocolBlock,
@@ -709,7 +999,9 @@ export async function activate(ctx) {
         hasToken: Boolean(settings.mcpToken),
         pollIntervalSec: settings.pollIntervalSec,
         defaultAssignLeader: settings.defaultAssignLeader,
+        autoDispatchOnIdle: settings.autoDispatchOnIdle,
       },
+      dispatcher: dispatcher.getStatus(),
       mcp: mcp.getStatus(),
       stdioBridgePath,
     });
@@ -743,6 +1035,7 @@ export async function activate(ctx) {
   });
 
   return async () => {
+    dispatcher.stop();
     await mcp.stop();
   };
 }

@@ -57,15 +57,29 @@ export async function mount(root, api) {
     }, 2400);
   }
 
+  function isAutoCollabEnabled(overview = state.overview) {
+    return overview?.settings?.autoDispatchOnIdle === true;
+  }
+
   function renderSidebarMarkup(overview) {
     const rooms = overview?.rooms ?? [];
+    const autoCollab = isAutoCollabEnabled(overview);
     const totalNeedsHuman = overview?.needsHumanTasks?.length ?? 0;
+    const totalQueued = overview?.queuedTasks?.length ?? 0;
     const totalActive = overview?.activeTasks?.length ?? 0;
     return `
       <button type="button" class="gtbp-nav-item${state.selectedNav === "needsHuman" ? " is-active" : ""}" data-gtbp-nav="needsHuman">
         <span>${escapeHtml(t("page.navNeedsHuman"))}</span>
         ${totalNeedsHuman > 0 ? `<span class="gtbp-badge-warn">${totalNeedsHuman}</span>` : ""}
       </button>
+      ${
+        autoCollab
+          ? `<button type="button" class="gtbp-nav-item${state.selectedNav === "queued" ? " is-active" : ""}" data-gtbp-nav="queued">
+              <span>${escapeHtml(t("page.navQueued"))}</span>
+              ${totalQueued > 0 ? `<span class="gtbp-badge-queued">${totalQueued}</span>` : ""}
+            </button>`
+          : ""
+      }
       <button type="button" class="gtbp-nav-item${state.selectedNav === "active" ? " is-active" : ""}" data-gtbp-nav="active">
         <span>${escapeHtml(t("page.navActive"))}</span>
         ${totalActive > 0 ? `<span class="gtbp-badge-open">${totalActive}</span>` : ""}
@@ -88,6 +102,7 @@ export async function mount(root, api) {
                     </span>
                     <span class="gtbp-nav-badges">
                       ${r.counts.needsHuman > 0 ? `<span class="gtbp-badge-warn">${r.counts.needsHuman}</span>` : ""}
+                      ${autoCollab && (r.counts.queued ?? 0) > 0 ? `<span class="gtbp-badge-queued">⏳${r.counts.queued}</span>` : ""}
                       ${r.counts.open > 0 ? `<span class="gtbp-badge-open">${r.counts.open}</span>` : ""}
                     </span>
                   </button>
@@ -96,6 +111,137 @@ export async function mount(root, api) {
               .join("")
       }
     `;
+  }
+
+  function renderTopCollabToggle(overview) {
+    const isOn = isAutoCollabEnabled(overview);
+    const titleAttr = isOn ? t("hud.autoCollabTitleOn") : t("hud.autoCollabTitleOff");
+    return `
+      <button
+        type="button"
+        class="gtb-collab-toggle gtbp-collab-toggle${isOn ? " is-on" : ""}"
+        data-gtbp-toggle-auto-dispatch
+        role="switch"
+        aria-checked="${isOn ? "true" : "false"}"
+        title="${escapeHtml(titleAttr)}"
+      >
+        <span class="gtb-collab-toggle-left">
+          <span class="gtb-collab-dot"></span>
+          <span class="gtb-collab-name">${escapeHtml(t("hud.autoCollabLabel"))}</span>
+          <span class="gtb-collab-state">${escapeHtml(isOn ? t("hud.autoCollabStateOn") : t("hud.autoCollabStateOff"))}</span>
+        </span>
+        <span class="gtb-collab-toggle-right">
+          <span class="gtb-collab-action">${escapeHtml(isOn ? t("hud.autoCollabActionDisable") : t("hud.autoCollabActionEnable"))}</span>
+          <span class="gtb-switch-track" aria-hidden="true"><span class="gtb-switch-thumb"></span></span>
+        </span>
+      </button>
+    `;
+  }
+
+  function bindTopCollabToggle() {
+    root.querySelector("[data-gtbp-toggle-auto-dispatch]")?.addEventListener("click", async () => {
+      const nextVal = !isAutoCollabEnabled();
+      try {
+        await invoke("settings.apply", { autoDispatchOnIdle: nextVal });
+        showToast(nextVal ? t("hud.autoDispatchOnToast") : t("hud.autoDispatchOffToast"));
+        await refreshOverview();
+      } catch (error) {
+        state.error = t("error.action", {
+          message: error instanceof Error ? error.message : String(error),
+        });
+        render();
+      }
+    });
+  }
+
+  function bindMcpEvents() {
+    root.querySelector("[data-gtbp-toggle-mcp]")?.addEventListener("click", () => {
+      state.showMcpPanel = !state.showMcpPanel;
+      render();
+    });
+
+    for (const btn of root.querySelectorAll("[data-gtbp-snippet-tab]")) {
+      btn.addEventListener("click", () => {
+        state.snippetTab = btn.getAttribute("data-gtbp-snippet-tab") || "codex";
+        render();
+      });
+    }
+
+    root.querySelector("[data-gtbp-copy-snippet]")?.addEventListener("click", async () => {
+      const code = root.querySelector("[data-gtbp-snippet-code]")?.textContent ?? "";
+      const ok = await copyToClipboard(code);
+      showToast(ok ? t("header.copied") : t("header.copyFailed"));
+    });
+
+    root.querySelector("[data-gtbp-sync-room-memory]")?.addEventListener("click", async (e) => {
+      const roomId = e.currentTarget.getAttribute("data-gtbp-sync-room-memory");
+      if (!roomId) return;
+      try {
+        const res = await invoke("group.syncMemoryProtocol", {
+          scopeId: roomId,
+          locale: state.locale,
+        });
+        showToast(
+          res.updated
+            ? t("header.memorySyncedToast", { version: res.memoryVersion })
+            : t("header.memoryUpToDate"),
+        );
+        await refreshSidebarCountsOnly();
+      } catch (error) {
+        state.error = t("error.action", {
+          message: error instanceof Error ? error.message : String(error),
+        });
+        render();
+      }
+    });
+
+    root.querySelector("[data-gtbp-port-form]")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const portInput = root.querySelector("[data-gtbp-port-input]");
+      const port = Number.parseInt(portInput?.value ?? "", 10);
+      if (!Number.isInteger(port) || port < 1024 || port > 65535) return;
+      try {
+        await invoke("settings.apply", { mcpEnabled: true, mcpPort: port });
+        showToast(t("page.mcpRestarted"));
+        await refreshOverview();
+      } catch (error) {
+        state.error = t("error.action", {
+          message: error instanceof Error ? error.message : String(error),
+        });
+        render();
+      }
+    });
+  }
+
+  async function refreshOuterShellOnly() {
+    if (disposed) return;
+    try {
+      const next = await invoke("board.overview");
+      if (disposed) return;
+      state.overview = next;
+      if (!isAutoCollabEnabled(next) && state.selectedNav === "queued") {
+        state.selectedNav = "needsHuman";
+        render();
+        return;
+      }
+      const topCollabEl = root.querySelector("[data-gtbp-top-collab]");
+      if (topCollabEl) {
+        topCollabEl.innerHTML = renderTopCollabToggle(next);
+        bindTopCollabToggle();
+      }
+      const mcpSlotEl = root.querySelector("[data-gtbp-mcp-slot]");
+      if (mcpSlotEl) {
+        mcpSlotEl.innerHTML = renderMcpSection(next);
+        bindMcpEvents();
+      }
+      const sidebarEl = root.querySelector("[data-gtbp-sidebar]");
+      if (sidebarEl) {
+        sidebarEl.innerHTML = renderSidebarMarkup(next);
+        bindSidebarNavEvents();
+      }
+    } catch {
+      // Non-fatal background sync.
+    }
   }
 
   function bindSidebarNavEvents() {
@@ -130,8 +276,12 @@ export async function mount(root, api) {
       if (disposed) return;
       state.overview = overview;
       state.error = null;
+      if (!isAutoCollabEnabled(overview) && state.selectedNav === "queued") {
+        state.selectedNav = "needsHuman";
+      }
       if (
         state.selectedNav !== "needsHuman" &&
+        state.selectedNav !== "queued" &&
         state.selectedNav !== "active" &&
         !overview.rooms.some((r) => r.roomId === state.selectedNav)
       ) {
@@ -158,7 +308,9 @@ export async function mount(root, api) {
       hasToken: settings.hasToken,
     });
     const activeRoom =
-      state.selectedNav !== "needsHuman" && state.selectedNav !== "active"
+      state.selectedNav !== "needsHuman" &&
+      state.selectedNav !== "queued" &&
+      state.selectedNav !== "active"
         ? (overview?.rooms ?? []).find((r) => r.roomId === state.selectedNav) ?? null
         : (overview?.rooms ?? [])[0] ?? null;
 
@@ -172,6 +324,7 @@ export async function mount(root, api) {
         roomId: activeRoom?.roomId,
         roomTitle: activeRoom?.title,
         locale: state.locale,
+        autoCollabEnabled: isAutoCollabEnabled(overview),
       }),
     };
     const activeSnippet = snippetMap[state.snippetTab] ?? snippets.codex;
@@ -270,8 +423,15 @@ export async function mount(root, api) {
     `;
   }
 
-  function renderTaskQueue(items, { titleKey, emptyKey, isNeedsHumanQueue }) {
+  function formatQueueReason(reason) {
+    const key = reason ? `queue.reason.${reason}` : "queue.reason.manual_queue";
+    const translated = t(key);
+    return translated === key ? t("queue.reason.manual_queue") : translated;
+  }
+
+  function renderTaskQueue(items, { titleKey, emptyKey, isNeedsHumanQueue, isQueuedQueue = false }) {
     const canSendDirect = state.overview?.bridge?.available === true;
+    const autoCollab = isAutoCollabEnabled();
     if (items.length === 0) {
       return `
         <div class="gtbp-queue-empty">
@@ -287,7 +447,7 @@ export async function mount(root, api) {
           ${items
             .map(
               (task) => `
-                <article class="gtb-card${task.needsHuman ? " is-needs-human" : ""}${task.priority === "high" ? " is-high-priority" : ""}">
+                <article class="gtb-card${task.needsHuman ? " is-needs-human" : ""}${autoCollab && task.dispatchState === "queued" ? " is-queued" : ""}${task.priority === "high" ? " is-high-priority" : ""}">
                   <div class="gtb-card-top">
                     <span class="gtb-meta-chip">${task.roomMode === "leader" ? "★ " : ""}${escapeHtml(task.roomTitle)}</span>
                     <span class="gtb-short-id">#${task.shortId}</span>
@@ -306,15 +466,33 @@ export async function mount(root, api) {
                     <span class="gtb-meta-time">${escapeHtml(formatRelativeTime(task.updatedAt, t))}</span>
                   </div>
                   <div class="gtbp-queue-task-title">${escapeHtml(task.title)}</div>
+                  ${
+                    autoCollab && task.status === "todo" && task.dispatchState === "queued"
+                      ? `<div class="gtb-dispatch-banner is-queued"><span>⏳ ${escapeHtml(t("queue.badgeQueued", { reason: formatQueueReason(task.queueReason) }))}</span></div>`
+                      : autoCollab && task.status === "todo" && task.dispatchState === "dispatched"
+                        ? `<div class="gtb-dispatch-banner is-dispatched"><span>📨 ${escapeHtml(
+                            task.dispatchMessageSeq
+                              ? t("queue.badgeDispatched", { seq: task.dispatchMessageSeq })
+                              : t("queue.badgeDispatchedNoSeq"),
+                          )}</span></div>`
+                        : ""
+                  }
                   ${task.progressNote ? `<p class="gtb-card-note">${escapeHtml(task.progressNote)}</p>` : ""}
                   <div class="gtb-card-actions">
                     <button type="button" class="gtb-btn-secondary" data-gtbp-open-room="${escapeHtml(task.scopeId)}">${escapeHtml(t("page.openRoom"))}</button>
                     ${
+                      autoCollab && isQueuedQueue && task.dispatchState === "queued"
+                        ? `<button type="button" class="gtb-btn-ghost" data-gtbp-cancel-queue="${escapeHtml(task.scopeId)}" data-gtbp-task-id="${escapeHtml(task.id)}">${escapeHtml(t("queue.actionCancelQueue"))}</button>`
+                        : ""
+                    }
+                    ${
                       canSendDirect && task.isGroup
                         ? `<button type="button" class="gtb-btn-ghost gtb-accent-text" data-gtbp-send-followup="${escapeHtml(task.scopeId)}" data-gtbp-task-id="${escapeHtml(task.id)}">${escapeHtml(
-                            !task.assigneeDisplayName && task.roomMode === "leader"
-                              ? t("card.sendFollowUpLeader")
-                              : t("card.sendFollowUp"),
+                            autoCollab && isQueuedQueue
+                              ? t("queue.actionDispatchNow")
+                              : !task.assigneeDisplayName && task.roomMode === "leader"
+                                ? t("card.sendFollowUpLeader")
+                                : t("card.sendFollowUp"),
                           )}</button>`
                         : ""
                     }
@@ -350,13 +528,20 @@ export async function mount(root, api) {
             emptyKey: "page.allNeedsHumanEmpty",
             isNeedsHumanQueue: true,
           })
-        : state.selectedNav === "active"
-          ? renderTaskQueue(overview?.activeTasks ?? [], {
-              titleKey: "page.allActiveTitle",
-              emptyKey: "page.allActiveEmpty",
+        : state.selectedNav === "queued"
+          ? renderTaskQueue(overview?.queuedTasks ?? [], {
+              titleKey: "page.allQueuedTitle",
+              emptyKey: "page.allQueuedEmpty",
               isNeedsHumanQueue: false,
+              isQueuedQueue: true,
             })
-          : "";
+          : state.selectedNav === "active"
+            ? renderTaskQueue(overview?.activeTasks ?? [], {
+                titleKey: "page.allActiveTitle",
+                emptyKey: "page.allActiveEmpty",
+                isNeedsHumanQueue: false,
+              })
+            : "";
 
     root.innerHTML = `
       <div class="gtbp-wrap">
@@ -365,12 +550,15 @@ export async function mount(root, api) {
             <h1 class="gtbp-title">${escapeHtml(t("page.title"))}</h1>
             <p class="gtbp-subtitle">${escapeHtml(t("page.subtitle"))}</p>
           </div>
-          <button type="button" class="gtb-btn-secondary" data-gtbp-refresh>${escapeHtml(t("header.refresh"))}</button>
+          <div class="gtbp-top-actions">
+            <div data-gtbp-top-collab>${renderTopCollabToggle(overview)}</div>
+            <button type="button" class="gtb-btn-secondary" data-gtbp-refresh>${escapeHtml(t("header.refresh"))}</button>
+          </div>
         </header>
 
         ${state.error ? `<div class="gtb-error" role="alert">${escapeHtml(state.error)}</div>` : ""}
 
-        ${renderMcpSection(overview)}
+        <div data-gtbp-mcp-slot>${renderMcpSection(overview)}</div>
 
         <div class="gtbp-main">
           <aside class="gtbp-sidebar" data-gtbp-sidebar>
@@ -386,66 +574,13 @@ export async function mount(root, api) {
       </div>
     `;
 
+    bindTopCollabToggle();
+
     root.querySelector("[data-gtbp-refresh]")?.addEventListener("click", () => {
       void refreshOverview();
     });
 
-    root.querySelector("[data-gtbp-toggle-mcp]")?.addEventListener("click", () => {
-      state.showMcpPanel = !state.showMcpPanel;
-      render();
-    });
-
-    for (const btn of root.querySelectorAll("[data-gtbp-snippet-tab]")) {
-      btn.addEventListener("click", () => {
-        state.snippetTab = btn.getAttribute("data-gtbp-snippet-tab") || "codex";
-        render();
-      });
-    }
-
-    root.querySelector("[data-gtbp-copy-snippet]")?.addEventListener("click", async () => {
-      const code = root.querySelector("[data-gtbp-snippet-code]")?.textContent ?? "";
-      const ok = await copyToClipboard(code);
-      showToast(ok ? t("header.copied") : t("header.copyFailed"));
-    });
-
-    root.querySelector("[data-gtbp-sync-room-memory]")?.addEventListener("click", async (e) => {
-      const roomId = e.currentTarget.getAttribute("data-gtbp-sync-room-memory");
-      if (!roomId) return;
-      try {
-        const res = await invoke("group.syncMemoryProtocol", {
-          scopeId: roomId,
-          locale: state.locale,
-        });
-        showToast(
-          res.updated
-            ? t("header.memorySyncedToast", { version: res.memoryVersion })
-            : t("header.memoryUpToDate"),
-        );
-        await refreshSidebarCountsOnly();
-      } catch (error) {
-        state.error = t("error.action", {
-          message: error instanceof Error ? error.message : String(error),
-        });
-        render();
-      }
-    });
-
-    root.querySelector("[data-gtbp-port-form]")?.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const portInput = root.querySelector("[data-gtbp-port-input]");
-      const port = Number.parseInt(portInput?.value ?? "", 10);
-      if (!Number.isInteger(port) || port < 1024 || port > 65535) return;
-      try {
-        await invoke("settings.apply", { mcpEnabled: true, mcpPort: port });
-        showToast(t("page.mcpRestarted"));
-        await refreshOverview();
-      } catch (error) {
-        state.error = t("error.action", {
-          message: error instanceof Error ? error.message : String(error),
-        });
-        render();
-      }
-    });
+    bindMcpEvents();
 
     bindSidebarNavEvents();
 
@@ -453,6 +588,29 @@ export async function mount(root, api) {
       btn.addEventListener("click", () => {
         state.selectedNav = btn.getAttribute("data-gtbp-open-room") || "needsHuman";
         render();
+      });
+    }
+
+    for (const btn of root.querySelectorAll("[data-gtbp-cancel-queue]")) {
+      btn.addEventListener("click", async () => {
+        const scopeId = btn.getAttribute("data-gtbp-cancel-queue");
+        const taskId = btn.getAttribute("data-gtbp-task-id");
+        if (!scopeId || !taskId) return;
+        try {
+          const res = await invoke("task.dispatch", {
+            scopeId,
+            taskId,
+            mode: "cancel",
+            locale: state.locale,
+          });
+          showToast(t("queue.cancelledToast", { shortId: res.task?.shortId ?? "?" }));
+          await refreshOverview();
+        } catch (error) {
+          state.error = t("error.action", {
+            message: error instanceof Error ? error.message : String(error),
+          });
+          render();
+        }
       });
     }
 
@@ -470,6 +628,7 @@ export async function mount(root, api) {
           } else {
             showToast(t("card.followUpSentRoom", { seq: res.seq ?? "?" }));
           }
+          await refreshOverview();
         } catch (error) {
           state.error = t("error.action", {
             message: error instanceof Error ? error.message : String(error),
@@ -500,7 +659,11 @@ export async function mount(root, api) {
     }
 
     // Mount reusable board view for selected room
-    if (state.selectedNav !== "needsHuman" && state.selectedNav !== "active") {
+    if (
+      state.selectedNav !== "needsHuman" &&
+      state.selectedNav !== "queued" &&
+      state.selectedNav !== "active"
+    ) {
       const contentEl = root.querySelector("[data-gtbp-content]");
       if (contentEl) {
         boardController = mountTaskBoardView({
@@ -513,6 +676,9 @@ export async function mount(root, api) {
           allowScopeSwitch: false,
           onBoardChanged: () => {
             void refreshSidebarCountsOnly();
+          },
+          onAutoCollabChange: () => {
+            void refreshOuterShellOnly();
           },
         });
       }
@@ -546,12 +712,16 @@ export async function mount(root, api) {
           prevMcp?.port !== res.mcp?.port ||
           prevSettings?.mcpEnabled !== res.settings?.mcpEnabled ||
           prevSettings?.hasToken !== res.settings?.hasToken;
+        const collabChanged =
+          prevSettings?.autoDispatchOnIdle !== res.settings?.autoDispatchOnIdle;
         state.overview = {
           ...state.overview,
           mcp: res.mcp ?? state.overview.mcp,
           settings: res.settings ?? state.overview.settings,
         };
-        if (mcpChanged) {
+        if (collabChanged) {
+          void refreshOverview();
+        } else if (mcpChanged) {
           render();
         }
       })

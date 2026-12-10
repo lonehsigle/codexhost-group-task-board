@@ -11,7 +11,7 @@ import { createTranslator } from "./i18n.mjs";
 
 const STATUS_ORDER = ["todo", "in_progress", "blocked", "done", "cancelled"];
 const PRIORITY_ORDER = ["high", "normal", "low"];
-const FILTERS = ["all", "needsHuman", "active", "todo", "done"];
+const FILTERS = ["all", "queued", "needsHuman", "active", "todo", "done"];
 const MAX_BLOCKED_BY_ROWS = 10;
 
 const PLUS_ICON_SVG =
@@ -51,9 +51,15 @@ function resolveActorDisplayName(room, actor) {
   if (!clean) return "";
   if (room && Array.isArray(room.members)) {
     const lower = clean.toLowerCase();
-    const matched = room.members.find(
-      (m) => m.displayName.toLowerCase() === lower || m.handle.toLowerCase() === lower,
-    );
+    const matched =
+      room.members.find(
+        (m) =>
+          m.status !== "removed" &&
+          (m.displayName.toLowerCase() === lower || m.handle.toLowerCase() === lower),
+      ) ??
+      room.members.find(
+        (m) => m.displayName.toLowerCase() === lower || m.handle.toLowerCase() === lower,
+      );
     if (matched) return matched.displayName;
   }
   return clean;
@@ -112,9 +118,17 @@ function getDepState(task, tasksByShortId) {
   };
 }
 
+function isTaskQueuedOrClaimable(task) {
+  if (task.status !== "todo") return false;
+  if (task.dispatchState === "queued" || task.dispatchState === "dispatched") return true;
+  return !task.assigneeMemberId && !stripAt(task.assignee);
+}
+
 function filterTasks(tasks, filter, memberFilterId, room) {
   let list = tasks;
-  if (filter === "needsHuman") {
+  if (filter === "queued") {
+    list = list.filter(isTaskQueuedOrClaimable);
+  } else if (filter === "needsHuman") {
     list = list.filter((t) => t.needsHuman && t.status !== "done" && t.status !== "cancelled");
   } else if (filter === "active") {
     list = list.filter((t) => t.status === "in_progress" || t.status === "blocked");
@@ -169,6 +183,7 @@ export function mountTaskBoardView({
   onBoardChanged = null,
   onNavigateThread = null,
   onTitleChange = null,
+  onAutoCollabChange = null,
 }) {
   const state = {
     locale: getLocale(),
@@ -180,16 +195,31 @@ export function mountTaskBoardView({
     room: null,
     rooms: [],
     board: { scopeId: initialScopeId ?? "", boardVersion: 0, tasks: [] },
-    counts: { total: 0, open: 0, todo: 0, inProgress: 0, blocked: 0, done: 0, cancelled: 0, needsHuman: 0 },
+    counts: {
+      total: 0,
+      open: 0,
+      todo: 0,
+      inProgress: 0,
+      blocked: 0,
+      done: 0,
+      cancelled: 0,
+      needsHuman: 0,
+      queued: 0,
+      dispatchedPending: 0,
+      unassignedOpen: 0,
+    },
     brief: "",
     sourceMessages: {},
     memoryInfo: null,
     mcp: { running: false, port: null, url: null, error: null },
     bridge: { available: false, hasActivityApi: false, hasHarnessApi: false },
+    dispatcher: { enabled: false, watching: false },
     pollIntervalSec: 2,
     defaultAssignLeader: true,
+    autoDispatchOnIdle: false,
     filter: "all",
     memberFilterId: null,
+    reassigningTaskId: null,
     showCreateOptions: false,
     createDraft: {
       title: "",
@@ -313,6 +343,7 @@ export function mountTaskBoardView({
       const payload = await invoke("context.resolve", {
         ...(requestedManualOverride && requestedScopeId ? { scopeId: requestedScopeId } : {}),
         ...(requestedSessionId ? { sessionId: requestedSessionId } : {}),
+        locale: state.locale,
       });
       if (disposed || reqSeq !== loadSeq) return;
       const incomingVersion = payload?.board?.boardVersion ?? 0;
@@ -326,6 +357,10 @@ export function mountTaskBoardView({
         typeof payload?.defaultAssignLeader === "boolean"
           ? payload.defaultAssignLeader
           : state.defaultAssignLeader;
+      const incomingAutoDispatch =
+        typeof payload?.autoDispatchOnIdle === "boolean"
+          ? payload.autoDispatchOnIdle
+          : state.autoDispatchOnIdle;
 
       if (silent && sameScope && incomingVersion < state.board.boardVersion) {
         return;
@@ -339,6 +374,7 @@ export function mountTaskBoardView({
         sameMemory &&
         sameBridge &&
         incomingDefaultLeader === state.defaultAssignLeader &&
+        incomingAutoDispatch === state.autoDispatchOnIdle &&
         payload?.mcp?.running === state.mcp.running &&
         payload?.mcp?.port === state.mcp.port
       ) {
@@ -367,8 +403,13 @@ export function mountTaskBoardView({
       state.memoryInfo = payload.memoryInfo ?? null;
       state.mcp = payload.mcp ?? state.mcp;
       state.bridge = payload.bridge ?? state.bridge;
+      state.dispatcher = payload.dispatcher ?? state.dispatcher;
       state.pollIntervalSec = payload.pollIntervalSec ?? state.pollIntervalSec;
       state.defaultAssignLeader = incomingDefaultLeader;
+      state.autoDispatchOnIdle = incomingAutoDispatch;
+      if (!state.autoDispatchOnIdle && state.filter === "queued") {
+        state.filter = "all";
+      }
       state.pendingExternalVersion = null;
       state.loading = false;
       state.error = null;
@@ -449,8 +490,31 @@ export function mountTaskBoardView({
     return leader ? leader.memberId : "";
   }
 
+  function computeMemberWorkloadMap() {
+    const map = new Map();
+    if (!state.room) return map;
+    for (const task of state.board.tasks) {
+      if (task.status === "done" || task.status === "cancelled") continue;
+      const m = resolveMemberForTask(state.room, task);
+      if (!m) continue;
+      const entry = map.get(m.memberId) ?? { open: 0, inProgress: 0, queued: 0 };
+      entry.open += 1;
+      if (task.status === "in_progress") entry.inProgress += 1;
+      if (task.status === "todo" && task.dispatchState === "queued") entry.queued += 1;
+      map.set(m.memberId, entry);
+    }
+    return map;
+  }
+
+  function formatQueueReasonLabel(reason) {
+    const key = reason ? `queue.reason.${reason}` : "queue.reason.manual_queue";
+    const translated = t(key);
+    return translated === key ? t("queue.reason.manual_queue") : translated;
+  }
+
   function renderMemberOptions(selectedAssignee, selectedMemberId = null) {
     const members = activeMembers();
+    const workloadMap = computeMemberWorkloadMap();
     const opts = [`<option value="">${escapeHtml(t("new.unassigned"))}</option>`];
     const rawSelected = stripAt(selectedAssignee);
     const normSelected = rawSelected.toLowerCase();
@@ -462,9 +526,14 @@ export function mountTaskBoardView({
         (normSelected &&
           (normSelected === m.displayName.toLowerCase() || normSelected === m.handle.toLowerCase()));
       if (isSelected) matched = true;
+      const wl = workloadMap.get(m.memberId);
       const tags = [];
       if (m.isLeader) tags.push(t("hud.leaderBadge"));
       if (m.status === "muted") tags.push(t("card.assigneeMuted"));
+      if (m.runtimeState === "running") tags.push(t("hud.memberWorking"));
+      else if (m.runtimeState === "waiting") tags.push(t("hud.memberWaiting"));
+      else if (m.status !== "muted") tags.push(t("hud.memberIdle"));
+      if (wl && wl.open > 0) tags.push(`${wl.open}`);
       const prefix = m.isLeader ? "★ " : "";
       const suffix = tags.length > 0 ? ` [${tags.join(" · ")}]` : "";
       opts.push(
@@ -494,6 +563,38 @@ export function mountTaskBoardView({
     return opts.join("");
   }
 
+  function renderCollabModeBar() {
+    const isOn = state.autoDispatchOnIdle === true;
+    const titleAttr = isOn ? t("hud.autoCollabTitleOn") : t("hud.autoCollabTitleOff");
+    const offlineHint =
+      isOn && state.mode === "group" && !state.bridge.available
+        ? `<span class="gtb-collab-hint">${escapeHtml(t("hud.autoCollabBridgeOffline"))}</span>`
+        : "";
+    return `
+      <div class="gtb-collab-bar${isOn ? " is-on" : ""}">
+        <button
+          type="button"
+          class="gtb-collab-toggle${isOn ? " is-on" : ""}"
+          data-gtb-toggle-auto-dispatch
+          role="switch"
+          aria-checked="${isOn ? "true" : "false"}"
+          title="${escapeHtml(titleAttr)}"
+        >
+          <span class="gtb-collab-toggle-left">
+            <span class="gtb-collab-dot"></span>
+            <span class="gtb-collab-name">${escapeHtml(t("hud.autoCollabLabel"))}</span>
+            <span class="gtb-collab-state">${escapeHtml(isOn ? t("hud.autoCollabStateOn") : t("hud.autoCollabStateOff"))}</span>
+          </span>
+          <span class="gtb-collab-toggle-right">
+            <span class="gtb-collab-action">${escapeHtml(isOn ? t("hud.autoCollabActionDisable") : t("hud.autoCollabActionEnable"))}</span>
+            <span class="gtb-switch-track" aria-hidden="true"><span class="gtb-switch-thumb"></span></span>
+          </span>
+        </button>
+        ${offlineHint}
+      </div>
+    `;
+  }
+
   function renderGroupHud() {
     if (state.mode !== "group" || !state.room) return "";
     const room = state.room;
@@ -510,6 +611,11 @@ export function mountTaskBoardView({
       ? `<span class="gtb-hud-pill is-danger">⏸ ${escapeHtml(t("hud.relayPaused"))}</span>`
       : "";
 
+    const queuedPill =
+      state.autoDispatchOnIdle && (state.counts.queued ?? 0) > 0
+        ? `<button type="button" class="gtb-hud-pill is-queued" data-gtb-filter="queued">⏳ ${escapeHtml(t("hud.queuedBadge", { count: state.counts.queued }))}</button>`
+        : "";
+
     const mem = state.memoryInfo;
     const memBtn = state.bridge.available
       ? `<button type="button" class="gtb-hud-action${mem?.hasBoardProtocol ? " is-synced" : " is-accent"}" data-gtb-sync-memory title="${escapeHtml(
@@ -523,13 +629,7 @@ export function mountTaskBoardView({
         ? `<span class="gtb-hud-pill is-ok">✓ ${escapeHtml(t("header.memorySynced", { version: mem.version }))}</span>`
         : "";
 
-    // Open task counts per member
-    const openByMember = new Map();
-    for (const task of state.board.tasks) {
-      if (task.status === "done" || task.status === "cancelled") continue;
-      const m = resolveMemberForTask(room, task);
-      if (m) openByMember.set(m.memberId, (openByMember.get(m.memberId) ?? 0) + 1);
-    }
+    const workloadMap = computeMemberWorkloadMap();
 
     const rosterHtml =
       members.length > 0
@@ -540,31 +640,38 @@ export function mountTaskBoardView({
             ${members
               .map((m) => {
                 const color = resolveMemberAccentColor(m.accentColor, m.displayName);
-                const taskCount = openByMember.get(m.memberId) ?? 0;
+                const wl = workloadMap.get(m.memberId) ?? { open: 0, inProgress: 0, queued: 0 };
                 const rtClass =
                   m.runtimeState === "running"
                     ? " is-working"
                     : m.runtimeState === "waiting"
                       ? " is-waiting"
                       : "";
-                const rtTitle =
+                const statusDesc =
                   m.runtimeState === "running"
                     ? t("hud.memberWorking")
                     : m.runtimeState === "waiting"
                       ? t("hud.memberWaiting")
                       : m.status === "muted"
                         ? t("hud.memberMuted")
-                        : m.note || m.roleName || m.displayName;
+                        : t("hud.memberIdle");
+                const extraDesc = [
+                  statusDesc,
+                  state.autoDispatchOnIdle && wl.queued > 0 ? t("hud.queuedBadge", { count: wl.queued }) : "",
+                  m.note || m.roleName || "",
+                ]
+                  .filter(Boolean)
+                  .join(" · ");
                 const navBtn = onNavigateThread
                   ? `<span class="gtb-member-jump" data-gtb-open-thread="${escapeHtml(m.threadId)}" title="${escapeHtml(t("hud.openThread", { name: m.displayName }))}">↗</span>`
                   : "";
-                return `<button type="button" class="gtb-member-chip${state.memberFilterId === m.memberId ? " is-active" : ""}${m.status === "muted" ? " is-muted" : ""}${rtClass}" data-gtb-member-filter="${escapeHtml(m.memberId)}" title="${escapeHtml(rtTitle)}">
+                return `<button type="button" class="gtb-member-chip${state.memberFilterId === m.memberId ? " is-active" : ""}${m.status === "muted" ? " is-muted" : ""}${rtClass}" data-gtb-member-filter="${escapeHtml(m.memberId)}" title="${escapeHtml(extraDesc)}">
                   <span class="gtb-member-dot" style="background:${escapeHtml(color)}"></span>
                   ${m.isLeader ? '<span class="gtb-leader-star">★</span>' : ""}
                   <span class="gtb-member-name">${escapeHtml(m.displayName)}</span>
                   ${m.runtimeState === "running" ? '<span class="gtb-rt-dot is-running"></span>' : ""}
                   ${m.runtimeState === "waiting" ? '<span class="gtb-rt-dot is-waiting"></span>' : ""}
-                  ${taskCount > 0 ? `<span class="gtb-pill-count">${taskCount}</span>` : ""}
+                  ${wl.open > 0 ? `<span class="gtb-pill-count">${wl.open}</span>` : ""}
                   ${navBtn}
                 </button>`;
               })
@@ -577,6 +684,7 @@ export function mountTaskBoardView({
         <div class="gtb-hud-row">
           ${leaderPill}
           ${relayPill}
+          ${queuedPill}
           ${memBtn}
         </div>
         ${rosterHtml}
@@ -835,6 +943,26 @@ export function mountTaskBoardView({
 
     const isConfirmingDelete = state.confirmDeleteTaskId === task.id;
     const canSendDirect = state.bridge.available && state.mode === "group";
+    const autoCollab = state.autoDispatchOnIdle === true;
+    const detailDispatchBanner = !autoCollab
+      ? ""
+      : task.status === "todo" && task.dispatchState === "queued"
+        ? `<div class="gtb-dispatch-banner is-queued">
+            <span>⏳ ${escapeHtml(
+              t("queue.badgeQueued", {
+                reason: formatQueueReasonLabel(task.queueReason || "manual_queue"),
+              }),
+            )}</span>
+          </div>`
+        : task.status === "todo" && task.dispatchState === "dispatched"
+          ? `<div class="gtb-dispatch-banner is-dispatched">
+              <span>📨 ${escapeHtml(
+                task.dispatchMessageSeq
+                  ? t("queue.badgeDispatched", { seq: task.dispatchMessageSeq })
+                  : t("queue.badgeDispatchedNoSeq"),
+              )}</span>
+            </div>`
+          : "";
 
     return `
       <div class="gtb-detail" data-gtb-detail-pane>
@@ -851,6 +979,8 @@ export function mountTaskBoardView({
             ${escapeHtml(isConfirmingDelete ? t("card.confirmDelete") : t("card.delete"))}
           </button>
         </div>
+
+        ${detailDispatchBanner}
 
         ${sourceMsgHtml}
 
@@ -912,9 +1042,20 @@ export function mountTaskBoardView({
             <button type="submit" class="gtb-btn-primary" data-gtb-detail-save>${escapeHtml(t("detail.save"))}</button>
             ${
               canSendDirect
-                ? `<button type="button" class="gtb-btn-secondary" data-gtb-send-followup="${escapeHtml(task.id)}">${escapeHtml(
-                    !assignedMember && getRoomLeaderMember() ? t("card.sendFollowUpLeader") : t("card.sendFollowUp"),
-                  )}</button>
+                ? `${
+                    autoCollab && task.status === "todo" && task.dispatchState === "queued"
+                      ? `<button type="button" class="gtb-btn-secondary" data-gtb-dispatch-cancel="${escapeHtml(task.id)}">${escapeHtml(t("queue.actionCancelQueue"))}</button>
+                         <button type="button" class="gtb-btn-ghost gtb-accent-text" data-gtb-dispatch-now="${escapeHtml(task.id)}">${escapeHtml(t("queue.actionDispatchNow"))}</button>`
+                      : autoCollab &&
+                          task.status === "todo" &&
+                          (assignedMember?.runtimeState === "running" ||
+                            assignedMember?.runtimeState === "waiting")
+                        ? `<button type="button" class="gtb-btn-secondary gtb-queue-btn" data-gtb-dispatch-queue="${escapeHtml(task.id)}">⏳ ${escapeHtml(t("queue.actionQueue"))}</button>
+                           <button type="button" class="gtb-btn-ghost" data-gtb-dispatch-now="${escapeHtml(task.id)}">${escapeHtml(t("queue.actionForceNow"))}</button>`
+                        : `<button type="button" class="gtb-btn-secondary" data-gtb-send-followup="${escapeHtml(task.id)}">${escapeHtml(
+                            !assignedMember && getRoomLeaderMember() ? t("card.sendFollowUpLeader") : t("card.sendFollowUp"),
+                          )}</button>`
+                  }
                    ${
                      getRoomLeaderMember() && assignedMember && assignedMember.memberId !== getRoomLeaderMember()?.memberId
                        ? `<button type="button" class="gtb-btn-ghost gtb-accent-text" data-gtb-send-followup-leader="${escapeHtml(task.id)}">${escapeHtml(t("card.pingLeader"))}</button>`
@@ -995,9 +1136,75 @@ export function mountTaskBoardView({
     const accent = assignedMember
       ? resolveMemberAccentColor(assignedMember.accentColor, assignedMember.displayName)
       : null;
+    const autoCollab = state.autoDispatchOnIdle === true;
+    const isTodo = task.status === "todo";
+    const isQueued = autoCollab && isTodo && task.dispatchState === "queued";
+    const isDispatchedPending = autoCollab && isTodo && task.dispatchState === "dispatched";
+    const isAssigneeBusy =
+      assignedMember?.runtimeState === "running" || assignedMember?.runtimeState === "waiting";
+    const isReassigning = state.reassigningTaskId === task.id;
+
+    const dispatchBannerHtml = isQueued
+      ? `<div class="gtb-dispatch-banner is-queued">
+          <span>⏳ ${escapeHtml(
+            t("queue.badgeQueued", {
+              reason: formatQueueReasonLabel(
+                task.queueReason ||
+                  (!depState.ready
+                    ? "deps_pending"
+                    : assignedMember?.runtimeState === "running"
+                      ? "member_busy"
+                      : assignedMember?.runtimeState === "waiting"
+                        ? "member_waiting"
+                        : "manual_queue"),
+              ),
+            }),
+          )}</span>
+        </div>`
+      : isDispatchedPending
+        ? `<div class="gtb-dispatch-banner is-dispatched">
+            <span>📨 ${escapeHtml(
+              task.dispatchMessageSeq
+                ? t("queue.badgeDispatched", { seq: task.dispatchMessageSeq })
+                : t("queue.badgeDispatchedNoSeq"),
+            )}</span>
+          </div>`
+        : "";
+
+    const renderCardDispatchButtons = () => {
+      if (!canSendDirect) {
+        return `<button type="button" class="gtb-btn-ghost" data-gtb-followup="${escapeHtml(task.id)}">${escapeHtml(
+          !assignedMember && getRoomLeaderMember() ? t("card.followUpLeader") : t("card.followUp"),
+        )}</button>`;
+      }
+      if (!autoCollab) {
+        return `<button type="button" class="gtb-btn-ghost gtb-accent-text" data-gtb-send-followup="${escapeHtml(task.id)}">${escapeHtml(
+          !assignedMember && getRoomLeaderMember() ? t("card.sendFollowUpLeader") : t("card.sendFollowUp"),
+        )}</button>
+                <button type="button" class="gtb-btn-ghost" data-gtb-followup="${escapeHtml(task.id)}" title="${escapeHtml(t("card.copyFollowUp"))}">${escapeHtml(t("card.copyShort"))}</button>`;
+      }
+      if (isTodo && isQueued) {
+        return `<button type="button" class="gtb-btn-ghost" data-gtb-dispatch-cancel="${escapeHtml(task.id)}">${escapeHtml(t("queue.actionCancelQueue"))}</button>
+                <button type="button" class="gtb-btn-ghost gtb-accent-text" data-gtb-dispatch-now="${escapeHtml(task.id)}">${escapeHtml(t("queue.actionDispatchNow"))}</button>`;
+      }
+      if (isTodo && (isAssigneeBusy || !depState.ready)) {
+        return `<button type="button" class="gtb-btn-ghost gtb-queue-btn" data-gtb-dispatch-queue="${escapeHtml(task.id)}">⏳ ${escapeHtml(t("queue.actionQueue"))}</button>
+                <button type="button" class="gtb-btn-ghost" data-gtb-dispatch-now="${escapeHtml(task.id)}">${escapeHtml(t("queue.actionForceNow"))}</button>`;
+      }
+      if (isTodo) {
+        return `<button type="button" class="gtb-btn-ghost gtb-accent-text" data-gtb-dispatch-auto="${escapeHtml(task.id)}">${escapeHtml(
+          !assignedMember && getRoomLeaderMember() ? t("card.sendFollowUpLeader") : t("queue.actionDispatchNow"),
+        )}</button>
+                <button type="button" class="gtb-btn-ghost" data-gtb-followup="${escapeHtml(task.id)}" title="${escapeHtml(t("card.copyFollowUp"))}">${escapeHtml(t("card.copyShort"))}</button>`;
+      }
+      return `<button type="button" class="gtb-btn-ghost gtb-accent-text" data-gtb-send-followup="${escapeHtml(task.id)}">${escapeHtml(
+        !assignedMember && getRoomLeaderMember() ? t("card.sendFollowUpLeader") : t("card.sendFollowUp"),
+      )}</button>
+              <button type="button" class="gtb-btn-ghost" data-gtb-followup="${escapeHtml(task.id)}" title="${escapeHtml(t("card.copyFollowUp"))}">${escapeHtml(t("card.copyShort"))}</button>`;
+    };
 
     return `
-      <article class="gtb-card gtb-status-${escapeHtml(task.status)}${isActiveNeedsHuman ? " is-needs-human" : ""}${task.priority === "high" && task.status !== "done" && task.status !== "cancelled" ? " is-high-priority" : ""}" data-gtb-task-id="${escapeHtml(task.id)}">
+      <article class="gtb-card gtb-status-${escapeHtml(task.status)}${isActiveNeedsHuman ? " is-needs-human" : ""}${isQueued ? " is-queued" : ""}${task.priority === "high" && task.status !== "done" && task.status !== "cancelled" ? " is-high-priority" : ""}" data-gtb-task-id="${escapeHtml(task.id)}">
         <div class="gtb-card-top">
           <span class="gtb-short-id">#${task.shortId}</span>
           ${
@@ -1019,6 +1226,8 @@ export function mountTaskBoardView({
           ${escapeHtml(task.title)}
         </button>
 
+        ${dispatchBannerHtml}
+
         ${task.progressNote ? `<p class="gtb-card-note">${escapeHtml(task.progressNote)}</p>` : ""}
 
         ${renderCardDepsBlock()}
@@ -1033,6 +1242,11 @@ export function mountTaskBoardView({
             ${assignedMember?.status === "muted" ? `<em class="gtb-warn-inline">(${escapeHtml(t("card.assigneeMuted"))})</em>` : ""}
             ${assignedMember?.status === "removed" ? `<em class="gtb-warn-inline">(${escapeHtml(t("card.assigneeRemoved"))})</em>` : ""}
           </span>
+          ${
+            assignedMember?.runtimeState === "waiting" && onNavigateThread
+              ? `<button type="button" class="gtb-meta-chip gtb-waiting-jump" data-gtb-open-thread="${escapeHtml(assignedMember.threadId)}">${escapeHtml(t("queue.waitingApproveJump"))}</button>`
+              : ""
+          }
           ${
             showDeps
               ? totalPendingDeps === 0
@@ -1054,17 +1268,29 @@ export function mountTaskBoardView({
           <span class="gtb-meta-time">${escapeHtml(formatRelativeTime(task.updatedAt, t))}</span>
         </div>
 
+        ${
+          isReassigning && state.mode === "group" && state.room
+            ? `<div class="gtb-quick-reassign-row">
+                <select class="gtb-select gtb-quick-reassign-select" data-gtb-quick-reassign="${escapeHtml(task.id)}" aria-label="${escapeHtml(t("queue.actionReassign"))}">
+                  ${renderMemberOptions(task.assignee ?? "", assignedMember?.memberId ?? task.assigneeMemberId ?? null)}
+                </select>
+                <button type="button" class="gtb-btn-ghost" data-gtb-cancel-reassign>${escapeHtml(t("new.clearMessage"))}</button>
+              </div>`
+            : ""
+        }
+
         <div class="gtb-card-actions">
           <button type="button" class="gtb-btn-ghost" data-gtb-open-detail="${escapeHtml(task.id)}">${escapeHtml(t("card.detail"))}</button>
           ${
-            canSendDirect
-              ? `<button type="button" class="gtb-btn-ghost gtb-accent-text" data-gtb-send-followup="${escapeHtml(task.id)}">${escapeHtml(
-                  !assignedMember && getRoomLeaderMember() ? t("card.sendFollowUpLeader") : t("card.sendFollowUp"),
-                )}</button>
-                 <button type="button" class="gtb-btn-ghost" data-gtb-followup="${escapeHtml(task.id)}" title="${escapeHtml(t("card.copyFollowUp"))}">${escapeHtml(t("card.copyShort"))}</button>`
-              : `<button type="button" class="gtb-btn-ghost" data-gtb-followup="${escapeHtml(task.id)}">${escapeHtml(
-                  !assignedMember && getRoomLeaderMember() ? t("card.followUpLeader") : t("card.followUp"),
-                )}</button>`
+            autoCollab && isTodo && depState.ready
+              ? `<button type="button" class="gtb-btn-ghost" data-gtb-claim-task="${escapeHtml(task.id)}">${escapeHtml(t("queue.actionClaim"))}</button>`
+              : ""
+          }
+          ${renderCardDispatchButtons()}
+          ${
+            state.mode === "group" && state.room && task.status !== "done" && task.status !== "cancelled"
+              ? `<button type="button" class="gtb-btn-ghost" data-gtb-toggle-reassign="${escapeHtml(task.id)}">${escapeHtml(t("queue.actionReassign"))}</button>`
+              : ""
           }
           ${
             assignedMember && onNavigateThread
@@ -1087,23 +1313,28 @@ export function mountTaskBoardView({
     if (state.recentMessages.length === 0) {
       return `<div class="gtb-msg-picker"><div class="gtb-muted">${escapeHtml(t("new.noMessages"))}</div></div>`;
     }
+    const membersById = new Map((state.room?.members ?? []).map((m) => [m.memberId, m]));
     return `
       <div class="gtb-msg-picker">
         ${state.recentMessages
           .slice()
           .reverse()
-          .map(
-            (msg) => `
+          .map((msg) => {
+            const mentionedNames = (msg.mentionedMemberIds ?? [])
+              .map((id) => membersById.get(id)?.displayName)
+              .filter(Boolean);
+            return `
               <button type="button" class="gtb-msg-option${state.pickedSourceMessageSeq === msg.seq ? " is-selected" : ""}" data-gtb-pick-msg="${msg.seq}">
                 <div class="gtb-msg-option-head">
                   <span class="gtb-short-id">#${msg.seq}</span>
                   <strong>${escapeHtml(msg.senderName)}</strong>
+                  ${mentionedNames.length > 0 ? `<span class="gtb-meta-chip">${escapeHtml(t("new.msgMentioned", { names: mentionedNames.join(", ") }))}</span>` : ""}
                   ${msg.attachments.length > 0 ? `<span class="gtb-meta-chip">📎 ${msg.attachments.length}</span>` : ""}
                 </div>
                 <div class="gtb-msg-option-text">${escapeHtml(msg.excerpt || "(attachment)")}</div>
               </button>
-            `,
-          )
+            `;
+          })
           .join("")}
       </div>
     `;
@@ -1156,9 +1387,14 @@ export function mountTaskBoardView({
           </select>`
         : `<div class="gtb-scope-title">${escapeHtml(state.room?.title ?? t("header.sessionScope"))}</div>`;
 
-    const filtersHtml = FILTERS.map((key) => {
+    const autoCollab = state.autoDispatchOnIdle === true;
+    const claimableCount = autoCollab ? state.board.tasks.filter(isTaskQueuedOrClaimable).length : 0;
+    const visibleFilters = autoCollab ? FILTERS : FILTERS.filter((k) => k !== "queued");
+    const filtersHtml = visibleFilters.map((key) => {
       let badge = "";
-      if (key === "needsHuman" && state.counts.needsHuman > 0) {
+      if (key === "queued" && claimableCount > 0) {
+        badge = ` <span class="gtb-pill-count">${claimableCount}</span>`;
+      } else if (key === "needsHuman" && state.counts.needsHuman > 0) {
         badge = ` <span class="gtb-pill-count">${state.counts.needsHuman}</span>`;
       } else if (key === "active" && state.counts.inProgress + state.counts.blocked > 0) {
         badge = ` <span class="gtb-pill-count">${state.counts.inProgress + state.counts.blocked}</span>`;
@@ -1168,13 +1404,40 @@ export function mountTaskBoardView({
 
     const doneTotal = (state.counts.done ?? 0) + (state.counts.cancelled ?? 0);
     const canPostNotice = state.bridge.available && state.mode === "group";
+    const canAutoDispatch = autoCollab && canPostNotice;
     const defaultLeader = state.defaultAssignLeader ? getRoomLeaderMember() : null;
     const defaultCreateAssigneeId = getDefaultCreateAssigneeId();
     const effectiveCreateAssignee =
       state.createDraft.assignee !== null ? state.createDraft.assignee : defaultCreateAssigneeId;
+    const selectedCreateMember = effectiveCreateAssignee
+      ? activeMembers().find((m) => m.memberId === effectiveCreateAssignee) ?? null
+      : null;
+    const createHasDeps = parseBlockedByRows(state.createDraft.blockedByItems).length > 0;
+    const createQueueHintText =
+      canAutoDispatch && state.createDraft.notifyGroup
+        ? selectedCreateMember &&
+          (selectedCreateMember.runtimeState === "running" ||
+            selectedCreateMember.runtimeState === "waiting")
+          ? t("new.busyQueueHint", {
+              name: selectedCreateMember.displayName,
+              state:
+                selectedCreateMember.runtimeState === "running"
+                  ? t("hud.memberWorking")
+                  : t("hud.memberWaiting"),
+            })
+          : createHasDeps
+            ? t("new.depsQueueHint")
+            : ""
+        : "";
     const quickPlaceholder = defaultLeader
       ? t("new.placeholderLeader", { name: defaultLeader.displayName })
       : t("new.placeholder");
+    const showDraftBanner =
+      allowScopeSwitch &&
+      state.mode === "session" &&
+      typeof state.scopeId === "string" &&
+      state.scopeId.startsWith("session:draft-") &&
+      state.rooms.length > 0;
 
     const bodyHtml = selectedTask
       ? renderDetailView(selectedTask)
@@ -1182,6 +1445,11 @@ export function mountTaskBoardView({
         <form class="gtb-create-box" data-gtb-create-form>
           <div class="gtb-create-row">
             <input type="text" class="gtb-input" data-gtb-quick-title value="${escapeHtml(state.createDraft.title)}" placeholder="${escapeHtml(quickPlaceholder)}" maxlength="200"${state.loading ? " disabled" : ""} />
+            ${
+              state.mode === "group" && state.room
+                ? `<button type="button" class="gtb-btn-ghost" data-gtb-quick-from-msg title="${escapeHtml(t("new.pickMessage"))}"${state.loading ? " disabled" : ""}>${escapeHtml(t("header.fromMessages"))}</button>`
+                : ""
+            }
             <button type="button" class="gtb-btn-ghost" data-gtb-toggle-create-opts${state.loading ? " disabled" : ""}>${escapeHtml(t("new.more"))}</button>
             <button type="submit" class="gtb-btn-primary"${state.loading ? " disabled" : ""}>${escapeHtml(t("new.add"))}</button>
           </div>
@@ -1202,6 +1470,7 @@ export function mountTaskBoardView({
                       ? `<div class="gtb-muted gtb-leader-muted-hint">${escapeHtml(t("new.leaderMutedHint"))}</div>`
                       : ""
                   }
+                  <div class="gtb-queue-hint-banner" data-gtb-create-queue-hint${createQueueHintText ? "" : " hidden"}>${escapeHtml(createQueueHintText)}</div>
                   ${renderBlockedByEditor({ target: "create", items: state.createDraft.blockedByItems, showLabel: true })}
                   <input type="text" class="gtb-input" data-gtb-create-note value="${escapeHtml(state.createDraft.progressNote)}" placeholder="${escapeHtml(t("new.notePlaceholder"))}" maxlength="500" />
                   <div class="gtb-create-footer">
@@ -1211,7 +1480,7 @@ export function mountTaskBoardView({
                         <span>${escapeHtml(t("new.needsHuman"))}</span>
                       </label>
                       ${
-                        canPostNotice
+                        canAutoDispatch
                           ? `<label class="gtb-checkbox-row">
                               <input type="checkbox" data-gtb-create-notify-group${state.createDraft.notifyGroup ? " checked" : ""} />
                               <span>${escapeHtml(t("new.notifyGroup"))}</span>
@@ -1285,7 +1554,20 @@ export function mountTaskBoardView({
           </div>
         </header>
 
+        ${renderCollabModeBar()}
+
         ${renderGroupHud()}
+
+        ${
+          showDraftBanner
+            ? `<div class="gtb-draft-banner">
+                <span>${escapeHtml(t("header.draftHint"))}</span>
+                <button type="button" class="gtb-btn-ghost gtb-accent-text" data-gtb-switch-room="${escapeHtml(state.rooms[0].roomId)}">${escapeHtml(
+                  t("header.switchToRoom", { title: state.rooms[0].title }),
+                )}</button>
+              </div>`
+            : ""
+        }
 
         <div class="gtb-summary-bar">
           <span>${escapeHtml(t("summary.counts", state.counts))} · v${state.board.boardVersion}</span>
@@ -1383,6 +1665,7 @@ export function mountTaskBoardView({
         roomId: state.room?.roomId ?? state.scopeId,
         roomTitle: state.room?.title ?? "",
         locale: state.locale,
+        autoCollabEnabled: state.autoDispatchOnIdle === true,
       });
       const ok = await copyToClipboard(text);
       showToast(ok ? t("header.copied") : t("header.copyFailed"));
@@ -1488,22 +1771,106 @@ export function mountTaskBoardView({
       });
     }
 
-    root.querySelector("[data-gtb-toggle-create-opts]")?.addEventListener("click", () => {
-      captureCreateDraftFromDom();
-      state.showCreateOptions = !state.showCreateOptions;
-      if (!state.showCreateOptions) state.showRecentMessages = false;
-      render();
-      root.querySelector("[data-gtb-quick-title]")?.focus();
+    root.querySelector("[data-gtb-toggle-auto-dispatch]")?.addEventListener("click", async () => {
+      const nextVal = !state.autoDispatchOnIdle;
+      try {
+        const res = await invoke("settings.apply", { autoDispatchOnIdle: nextVal });
+        state.autoDispatchOnIdle =
+          typeof res?.settings?.autoDispatchOnIdle === "boolean"
+            ? res.settings.autoDispatchOnIdle
+            : nextVal;
+        if (res?.dispatcher) state.dispatcher = res.dispatcher;
+        if (!state.autoDispatchOnIdle) {
+          state.createDraft.notifyGroup = false;
+          if (state.filter === "queued") {
+            state.filter = "all";
+          }
+        }
+        render();
+        showToast(
+          state.autoDispatchOnIdle ? t("hud.autoDispatchOnToast") : t("hud.autoDispatchOffToast"),
+        );
+        if (typeof onAutoCollabChange === "function") {
+          onAutoCollabChange(state.autoDispatchOnIdle);
+        }
+      } catch (error) {
+        state.error = t("error.action", {
+          message: error instanceof Error ? error.message : String(error),
+        });
+        render();
+      }
     });
 
-    root.querySelector("[data-gtb-toggle-msg-picker]")?.addEventListener("click", async () => {
+    for (const btn of root.querySelectorAll("[data-gtb-switch-room]")) {
+      btn.addEventListener("click", () => {
+        const targetRoomId = btn.getAttribute("data-gtb-switch-room");
+        if (!targetRoomId) return;
+        state.scopeId = targetRoomId;
+        state.manualScopeOverride = true;
+        state.memberFilterId = null;
+        state.reassigningTaskId = null;
+        state.selectedTaskId = null;
+        state.detailDraft = null;
+        state.detailDirty = false;
+        resetCreateDraft();
+        void loadBoard();
+      });
+    }
+
+    const updateCreateQueueHintOnly = () => {
+      const hintEl = root.querySelector("[data-gtb-create-queue-hint]");
+      if (!hintEl) return;
+      const notifyEl = root.querySelector("[data-gtb-create-notify-group]");
+      const assigneeEl = root.querySelector("[data-gtb-create-assignee]");
+      const depInputs = root.querySelectorAll('[data-gtb-dep-input^="create:"]');
+      const notifyOn = notifyEl?.checked === true;
+      const assigneeId = assigneeEl ? assigneeEl.value : getDefaultCreateAssigneeId();
+      const member = assigneeId
+        ? activeMembers().find((m) => m.memberId === assigneeId) ?? null
+        : null;
+      const hasDeps =
+        parseBlockedByRows([...depInputs].map((el) => el.value)).length > 0;
+      let text = "";
+      if (notifyOn) {
+        if (member && (member.runtimeState === "running" || member.runtimeState === "waiting")) {
+          text = t("new.busyQueueHint", {
+            name: member.displayName,
+            state:
+              member.runtimeState === "running"
+                ? t("hud.memberWorking")
+                : t("hud.memberWaiting"),
+          });
+        } else if (hasDeps) {
+          text = t("new.depsQueueHint");
+        }
+      }
+      hintEl.textContent = text;
+      hintEl.hidden = !text;
+    };
+
+    root.querySelector("[data-gtb-create-assignee]")?.addEventListener("change", () => {
       captureCreateDraftFromDom();
-      state.showRecentMessages = !state.showRecentMessages;
+      updateCreateQueueHintOnly();
+    });
+
+    root.querySelector("[data-gtb-create-notify-group]")?.addEventListener("change", () => {
+      captureCreateDraftFromDom();
+      updateCreateQueueHintOnly();
+    });
+
+    const openRecentMessagesPicker = async ({ forceOpen = false } = {}) => {
+      captureCreateDraftFromDom();
+      if (forceOpen) {
+        state.showCreateOptions = true;
+        state.showRecentMessages = true;
+      } else {
+        state.showRecentMessages = !state.showRecentMessages;
+      }
       if (state.showRecentMessages && state.room) {
         state.recentMessagesLoading = true;
         render();
         try {
-          const res = await invoke("room.messages", { roomId: state.room.roomId, limit: 10 });
+          const res = await invoke("room.messages", { roomId: state.room.roomId, limit: 12 });
           state.recentMessages = Array.isArray(res?.messages) ? res.messages : [];
         } catch {
           state.recentMessages = [];
@@ -1512,6 +1879,22 @@ export function mountTaskBoardView({
         }
       }
       render();
+    };
+
+    root.querySelector("[data-gtb-quick-from-msg]")?.addEventListener("click", () => {
+      void openRecentMessagesPicker({ forceOpen: !state.showRecentMessages });
+    });
+
+    root.querySelector("[data-gtb-toggle-create-opts]")?.addEventListener("click", () => {
+      captureCreateDraftFromDom();
+      state.showCreateOptions = !state.showCreateOptions;
+      if (!state.showCreateOptions) state.showRecentMessages = false;
+      render();
+      root.querySelector("[data-gtb-quick-title]")?.focus();
+    });
+
+    root.querySelector("[data-gtb-toggle-msg-picker]")?.addEventListener("click", () => {
+      void openRecentMessagesPicker();
     });
 
     for (const btn of root.querySelectorAll("[data-gtb-pick-msg]")) {
@@ -1524,7 +1907,25 @@ export function mountTaskBoardView({
         state.pickedAttachments = (msg.attachments ?? []).map((a) => `${a.name}|${a.path}`);
         state.showRecentMessages = false;
         if (!state.createDraft.title.trim() && msg.excerpt) {
-          state.createDraft.title = msg.excerpt.split(/\r?\n/u)[0].slice(0, 120);
+          let firstLine = msg.excerpt.split(/\r?\n/u)[0].trim();
+          // Strip leading @displayName / @handle mentions so task titles stay clean and @-free
+          for (const m of state.room?.members ?? []) {
+            for (const token of [m.displayName, m.handle].filter(Boolean)) {
+              const escaped = token.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+              firstLine = firstLine.replace(new RegExp(`^@${escaped}(?:[,，:：\\s]+|$)`, "iu"), "").trim();
+            }
+          }
+          firstLine = firstLine.replace(/^(?:@[^\s,，:：]+[,，:：\s]*)+/u, "").trim();
+          state.createDraft.title = (firstLine || msg.excerpt.split(/\r?\n/u)[0].trim()).slice(0, 120);
+        }
+        // Smartly pre-select the first mentioned active member if user hasn't manually changed assignee
+        if (Array.isArray(msg.mentionedMemberIds) && msg.mentionedMemberIds.length > 0) {
+          const firstActiveMentioned = activeMembers().find((m) =>
+            msg.mentionedMemberIds.includes(m.memberId),
+          );
+          if (firstActiveMentioned) {
+            state.createDraft.assignee = firstActiveMentioned.memberId;
+          }
         }
         render();
         root.querySelector("[data-gtb-quick-title]")?.focus();
@@ -1626,6 +2027,7 @@ export function mountTaskBoardView({
         if (!target || !Number.isInteger(idx)) return;
         if (target === "create") {
           state.createDraft.blockedByItems[idx] = input.value;
+          updateCreateQueueHintOnly();
         } else if (target === "detail" && state.detailDraft) {
           state.detailDraft.blockedByItems[idx] = input.value;
           state.detailDirty = true;
@@ -1670,7 +2072,7 @@ export function mountTaskBoardView({
       const blockedBy = parseBlockedByRows(state.createDraft.blockedByItems);
       const progressNote = state.createDraft.progressNote.trim();
       const needsHuman = state.createDraft.needsHuman === true;
-      const notifyGroup = state.createDraft.notifyGroup === true;
+      const notifyGroup = state.autoDispatchOnIdle === true && state.createDraft.notifyGroup === true;
       state.busy = true;
       try {
         const res = await invoke("task.create", {
@@ -1701,6 +2103,23 @@ export function mountTaskBoardView({
             showToast(t("card.followUpSent", { target: res.dispatch.targetName, seq: res.dispatch.seq ?? "?" }));
           } else {
             showToast(t("card.followUpSentRoom", { seq: res.dispatch.seq ?? "?" }));
+          }
+        } else if (res.dispatch?.queued) {
+          const reasonText = formatQueueReasonLabel(res.dispatch.queueReason);
+          if (res.dispatch.targetName && res.dispatch.targetBusy) {
+            showToast(
+              t("queue.queuedToastWithTarget", {
+                target: res.dispatch.targetName,
+                shortId: res.task?.shortId ?? "?",
+              }),
+            );
+          } else {
+            showToast(
+              t("queue.queuedToast", {
+                shortId: res.task?.shortId ?? "?",
+                reason: reasonText,
+              }),
+            );
           }
         } else if (res.dispatch && res.dispatch.sent === false) {
           state.error = t("card.dispatchFailed", {
@@ -1792,6 +2211,150 @@ export function mountTaskBoardView({
       });
     }
 
+    const runTaskDispatchAction = async (taskId, mode) => {
+      if (!taskId || !state.scopeId) return;
+      try {
+        const res = await invoke("task.dispatch", {
+          scopeId: state.scopeId,
+          taskId,
+          mode,
+          locale: state.locale,
+        });
+        if (res?.board) {
+          applyMutationResponse(res);
+          if (state.selectedTaskId === taskId && res.task && !state.detailDirty) {
+            initDetailDraft(res.task);
+          }
+          render();
+        }
+        if (res.action === "cancelled") {
+          showToast(t("queue.cancelledToast", { shortId: res.task?.shortId ?? "?" }));
+        } else if (res.queued) {
+          const reasonText = formatQueueReasonLabel(res.queueReason);
+          if (res.targetName && res.targetBusy) {
+            showToast(
+              t("queue.queuedToastWithTarget", {
+                target: res.targetName,
+                shortId: res.task?.shortId ?? "?",
+              }),
+            );
+          } else {
+            showToast(
+              t("queue.queuedToast", {
+                shortId: res.task?.shortId ?? "?",
+                reason: reasonText,
+              }),
+            );
+          }
+        } else if (res.sent) {
+          if (res.targetName && res.targetMuted) {
+            showToast(t("card.followUpSentMuted", { target: res.targetName, seq: res.seq ?? "?" }));
+          } else if (res.targetName) {
+            showToast(t("card.followUpSent", { target: res.targetName, seq: res.seq ?? "?" }));
+          } else {
+            showToast(t("card.followUpSentRoom", { seq: res.seq ?? "?" }));
+          }
+        }
+      } catch (error) {
+        if (state.selectedTaskId) captureDetailDraftFromDom();
+        state.error = t("error.action", {
+          message: error instanceof Error ? error.message : String(error),
+        });
+        render();
+      }
+    };
+
+    for (const btn of root.querySelectorAll("[data-gtb-dispatch-auto]")) {
+      btn.addEventListener("click", () => {
+        void runTaskDispatchAction(btn.getAttribute("data-gtb-dispatch-auto"), "auto");
+      });
+    }
+    for (const btn of root.querySelectorAll("[data-gtb-dispatch-queue]")) {
+      btn.addEventListener("click", () => {
+        void runTaskDispatchAction(btn.getAttribute("data-gtb-dispatch-queue"), "queue");
+      });
+    }
+    for (const btn of root.querySelectorAll("[data-gtb-dispatch-now]")) {
+      btn.addEventListener("click", () => {
+        void runTaskDispatchAction(btn.getAttribute("data-gtb-dispatch-now"), "now");
+      });
+    }
+    for (const btn of root.querySelectorAll("[data-gtb-dispatch-cancel]")) {
+      btn.addEventListener("click", () => {
+        void runTaskDispatchAction(btn.getAttribute("data-gtb-dispatch-cancel"), "cancel");
+      });
+    }
+
+    for (const btn of root.querySelectorAll("[data-gtb-claim-task]")) {
+      btn.addEventListener("click", async () => {
+        const taskId = btn.getAttribute("data-gtb-claim-task");
+        const task = state.board.tasks.find((item) => item.id === taskId);
+        if (!task || !state.scopeId) return;
+        try {
+          const res = await invoke("task.update", {
+            scopeId: state.scopeId,
+            taskId,
+            patch: { status: "in_progress", actor: "human" },
+          });
+          applyMutationResponse(res);
+          render();
+          showToast(t("queue.claimedToast", { shortId: task.shortId }));
+        } catch (error) {
+          state.error = t("error.action", {
+            message: error instanceof Error ? error.message : String(error),
+          });
+          render();
+        }
+      });
+    }
+
+    for (const btn of root.querySelectorAll("[data-gtb-toggle-reassign]")) {
+      btn.addEventListener("click", () => {
+        const taskId = btn.getAttribute("data-gtb-toggle-reassign");
+        state.reassigningTaskId = state.reassigningTaskId === taskId ? null : taskId;
+        render();
+        if (state.reassigningTaskId) {
+          root.querySelector(`[data-gtb-quick-reassign="${state.reassigningTaskId}"]`)?.focus();
+        }
+      });
+    }
+
+    for (const btn of root.querySelectorAll("[data-gtb-cancel-reassign]")) {
+      btn.addEventListener("click", () => {
+        state.reassigningTaskId = null;
+        render();
+      });
+    }
+
+    for (const sel of root.querySelectorAll("[data-gtb-quick-reassign]")) {
+      sel.addEventListener("change", async () => {
+        const taskId = sel.getAttribute("data-gtb-quick-reassign");
+        const task = state.board.tasks.find((item) => item.id === taskId);
+        if (!task || !state.scopeId) return;
+        const val = sel.value;
+        state.reassigningTaskId = null;
+        try {
+          const res = await invoke("task.update", {
+            scopeId: state.scopeId,
+            taskId,
+            patch: { assignee: val || null, actor: "human" },
+          });
+          applyMutationResponse(res);
+          render();
+          if (res.task?.assignee) {
+            showToast(t("queue.reassignedToast", { shortId: task.shortId, target: res.task.assignee }));
+          } else {
+            showToast(t("queue.unassignedToast", { shortId: task.shortId }));
+          }
+        } catch (error) {
+          state.error = t("error.action", {
+            message: error instanceof Error ? error.message : String(error),
+          });
+          render();
+        }
+      });
+    }
+
     for (const btn of root.querySelectorAll("[data-gtb-send-followup]")) {
       btn.addEventListener("click", async () => {
         const taskId = btn.getAttribute("data-gtb-send-followup");
@@ -1802,6 +2365,10 @@ export function mountTaskBoardView({
             taskId,
             locale: state.locale,
           });
+          if (res?.board) {
+            applyMutationResponse(res);
+            render();
+          }
           if (res.targetName && res.targetMuted) {
             showToast(t("card.followUpSentMuted", { target: res.targetName, seq: res.seq ?? "?" }));
           } else if (res.targetName) {

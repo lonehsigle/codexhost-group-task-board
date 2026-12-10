@@ -186,23 +186,62 @@ export function buildMcpSnippets({ url, sseUrl, stdioBridgePath, hasToken }) {
   };
 }
 
-export function buildGroupMemoryProtocol({ room = null, roomId, roomTitle, locale }) {
+export function buildGroupMemoryProtocol({
+  room = null,
+  roomId,
+  roomTitle,
+  locale,
+  autoCollabEnabled = false,
+}) {
   const idHint = room?.roomId || roomId || "<roomId>";
   const title = room?.title || roomTitle || "";
   const titlePart = title ? (isChineseLocale(locale) ? `（${title}）` : ` (${title})`) : "";
   const leaderName = room?.leaderDisplayName || null;
 
-  if (isChineseLocale(locale)) {
+  if (!autoCollabEnabled) {
+    if (isChineseLocale(locale)) {
+      const lines = [
+        `## 群任务协同规范${titlePart}`,
+        `- 本群已启用 \`group-task-board\` 本地 MCP 任务看板（\`roomId\`: \`${idHint}\`，当前为人工协作模式）。`,
+        `- 开始行动前优先调用 \`group_room_context\` / \`group_task_list\` 确认任务分工与队友忙闲态；更新进展、优先级、前置依赖（\`blockedBy\`）、阻塞卡点与交付产物路径（\`addArtifacts\`）请写入看板，避免在群消息刷屏。`,
+        `- 在状态汇报或引用看板时**禁止**在队友名字前加 \`@\`，仅在需要下一步行动时才 \`@Name\`；若只需更新看板而无需发言，直接输出 \`[[NO_REPLY]]\`。`,
+        `- 需要人类拍板或验收时设置 \`needsHuman: true\`。`,
+      ];
+      if (leaderName) {
+        lines.push(
+          `- 当前为 **领队模式**（领队：${leaderName}）：由领队统一拆解与 \`@\` 调度成员，其余成员完成后更新看板并仅向领队 ${leaderName} 汇报，勿私自 \`@\` 其他队友。`,
+        );
+      }
+      return lines.join("\n");
+    }
+
     const lines = [
-      `## 群任务协同规范${titlePart}`,
-      `- 本群已启用 \`group-task-board\` 本地 MCP 任务看板（\`roomId\`: \`${idHint}\`）。`,
-      `- 开始行动前优先调用 \`group_room_context\` / \`group_task_list\` 确认任务分工与队友忙闲态；更新进展、优先级、前置依赖（\`blockedBy\`）、阻塞卡点与交付产物路径（\`addArtifacts\`）请写入看板，避免在群消息刷屏。`,
-      `- 在状态汇报或引用看板时**禁止**在队友名字前加 \`@\`，仅在需要下一步行动时才 \`@Name\`；若只需更新看板而无需发言，直接输出 \`[[NO_REPLY]]\`。`,
-      `- 需要人类拍板或验收时设置 \`needsHuman: true\`。`,
+      `## Group Task Board Protocol${titlePart}`,
+      `- This room uses the local \`group-task-board\` MCP server (\`roomId\`: \`${idHint}\`, manual collaboration mode).`,
+      `- Call \`group_room_context\` / \`group_task_list\` before claiming work; keep ownership, priority, \`blockedBy\` dependencies, blockers, and deliverable paths (\`addArtifacts\`) on the board instead of posting long logs in chat.`,
+      `- Omit leading \`@\` before teammate names in status summaries or board quotes; write \`@Name\` only when waking the next actor, and output \`[[NO_REPLY]]\` when a board update needs no chat reply.`,
+      `- Set \`needsHuman: true\` whenever human approval or decision is needed.`,
     ];
     if (leaderName) {
       lines.push(
-        `- 当前为 **领队模式**（领队：${leaderName}）：由领队统一拆解与 \`@\` 调度成员，其余成员完成后更新看板并仅向领队 ${leaderName} 汇报，勿私自 \`@\` 其他队友。`,
+        `- **Leader Mode** is active (Leader: ${leaderName}): the leader breaks down and assigns work; non-leader members update the board and only @mention ${leaderName} for handoff.`,
+      );
+    }
+    return lines.join("\n");
+  }
+
+  if (isChineseLocale(locale)) {
+    const lines = [
+      `## 群任务协同规范${titlePart}`,
+      `- 本群已启用 \`group-task-board\` 本地 MCP 任务看板（\`roomId\`: \`${idHint}\`，已开启自动派发协作模式）。`,
+      `- 行动前先调 \`group_room_context\` 确认分工、队友忙闲态与名下待认领任务；开工用 \`group_task_claim\` 原子认领，进展/依赖（\`blockedBy\`）/产物（\`addArtifacts\`）写入看板。`,
+      `- 若目标成员正在运行中无法立即认领，**不要硬 \`@\` 打断**：用 \`group_task_create(..., dispatch: "queue")\` 或 \`group_task_dispatch(mode: "auto")\` 挂入看板排队，成员空闲后将自动 \`@\` 派发认领（或改派空闲队友）。`,
+      `- 完成任务调 \`group_task_update(status: "done")\` 后，请留意返回的 \`nextClaimableForActor\` 挂起任务，可顺手认领或向领队确认。`,
+      `- 状态汇报或引用看板时**禁止**在队友名前加 \`@\`，仅在需唤醒下一步行动时才 \`@Name\`；仅更新看板无需发言时输出 \`[[NO_REPLY]]\`；需人类拍板设 \`needsHuman: true\`。`,
+    ];
+    if (leaderName) {
+      lines.push(
+        `- **领队模式**（领队：${leaderName}）：由领队统一拆解与调度（忙则挂看板排队，闲则派发）；非领队成员完成后更新看板并仅向领队 ${leaderName} 汇报，勿私自 \`@\` 其他队友。`,
       );
     }
     return lines.join("\n");
@@ -210,14 +249,15 @@ export function buildGroupMemoryProtocol({ room = null, roomId, roomTitle, local
 
   const lines = [
     `## Group Task Board Protocol${titlePart}`,
-    `- This room uses the local \`group-task-board\` MCP server (\`roomId\`: \`${idHint}\`).`,
-    `- Call \`group_room_context\` / \`group_task_list\` before claiming work; keep ownership, priority, \`blockedBy\` dependencies, blockers, and deliverable paths (\`addArtifacts\`) on the board instead of posting long logs in chat.`,
-    `- Omit leading \`@\` before teammate names in status summaries or board quotes; write \`@Name\` only when waking the next actor, and output \`[[NO_REPLY]]\` when a board update needs no chat reply.`,
-    `- Set \`needsHuman: true\` whenever human approval or decision is needed.`,
+    `- This room uses the local \`group-task-board\` MCP server (\`roomId\`: \`${idHint}\`, auto-dispatch collaboration mode ON).`,
+    `- Call \`group_room_context\` before acting to inspect workload and your ready tasks; use \`group_task_claim\` to atomically claim work, and track \`blockedBy\` dependencies, blockers, and \`addArtifacts\` on the board.`,
+    `- When a teammate is currently working/waiting and cannot claim immediately, do **not** interrupt them with blind \`@\`: use \`group_task_create(..., dispatch: "queue")\` or \`group_task_dispatch(mode: "auto")\` to park the task on the board for automatic \`@\` dispatch once idle (or reassign to an idle teammate).`,
+    `- After marking a task done via \`group_task_update(status: "done")\`, check \`nextClaimableForActor\` for queued follow-up tasks assigned to you.`,
+    `- Never add leading \`@\` before teammate names in summaries or quotes; write \`@Name\` only when waking the next actor, emit \`[[NO_REPLY]]\` when no chat reply is needed, and set \`needsHuman: true\` when human input is required.`,
   ];
   if (leaderName) {
     lines.push(
-      `- **Leader Mode** is active (Leader: ${leaderName}): the leader breaks down and assigns work; non-leader members update the board and only @mention ${leaderName} for handoff.`,
+      `- **Leader Mode** (Leader: ${leaderName}): the leader breaks down and dispatches/queues work; non-leader members update the board and only @mention ${leaderName} for handoff.`,
     );
   }
   return lines.join("\n");

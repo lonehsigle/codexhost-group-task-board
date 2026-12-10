@@ -101,13 +101,12 @@ export function formatMemberTag(member) {
 function normalizeMember(raw, roomLastSeq, leaderMemberId) {
   if (!raw || typeof raw !== "object") return null;
   const memberId = typeof raw.memberId === "string" ? raw.memberId.trim() : "";
-  const handle = typeof raw.handle === "string" ? raw.handle.trim() : "";
+  const rawHandle = typeof raw.handle === "string" ? raw.handle.trim() : "";
+  const rawDisplay = typeof raw.displayName === "string" ? raw.displayName.trim() : "";
+  const handle = rawHandle || rawDisplay;
   const threadId = typeof raw.threadId === "string" ? raw.threadId.trim() : "";
   if (!memberId || !handle || !threadId) return null;
-  const displayName =
-    typeof raw.displayName === "string" && raw.displayName.trim()
-      ? raw.displayName.trim()
-      : handle;
+  const displayName = rawDisplay || handle;
   const status =
     raw.status === "muted" || raw.status === "removed" ? raw.status : "active";
   const roleSnapshot =
@@ -193,11 +192,14 @@ function normalizeRoom(raw, expectedId) {
     raw.unmentionedMemberId.trim()
       ? raw.unmentionedMemberId.trim()
       : null;
-  const rawMaxHops = Number.isInteger(raw.relayHopLimit)
-    ? raw.relayHopLimit
-    : Number.isInteger(raw.maxAgentHops)
-      ? raw.maxAgentHops
-      : 10;
+  const rawMaxHops =
+    Number.isInteger(raw.relayHopLimit) && raw.relayHopLimit > 0
+      ? raw.relayHopLimit
+      : Number.isInteger(raw.maxAgentHops) && raw.maxAgentHops > 0
+        ? raw.maxAgentHops
+        : Number.isInteger(raw.relayHopLimit)
+          ? raw.relayHopLimit
+          : 10;
   const memoryMaxBytes =
     Number.isInteger(raw.memoryMaxBytes) && raw.memoryMaxBytes >= 1024
       ? raw.memoryMaxBytes
@@ -310,6 +312,23 @@ export async function getGroupRoom(hostDataDir, roomId) {
   }
 }
 
+/** Extract a canonical room UUID from various host session/route references (UUID, group:<uuid>, group-room:<uuid>, codex://groups/<uuid>). */
+export function extractRoomIdFromRef(rawRef) {
+  if (typeof rawRef !== "string") return null;
+  const trimmed = rawRef.trim();
+  if (!trimmed) return null;
+  if (UUID_RE.test(trimmed)) return trimmed;
+  const prefixed = /^(?:group|group-room|room|codex:\/\/groups\/|codex:\/\/group\/)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/iu.exec(
+    trimmed,
+  );
+  if (prefixed) return prefixed[1];
+  const colonPrefixed = /^(?:group|group-room|room):([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/iu.exec(
+    trimmed,
+  );
+  if (colonPrefixed) return colonPrefixed[1];
+  return null;
+}
+
 /** Find the Group Chat room (and member entry) owning a given native Thread / Session ID. */
 export async function findGroupRoomByThreadId(hostDataDir, rawThreadId) {
   const target = normalizeThreadId(rawThreadId);
@@ -325,6 +344,27 @@ export async function findGroupRoomByThreadId(hostDataDir, rawThreadId) {
     if (!fallback) fallback = { room, member };
   }
   return fallback;
+}
+
+/**
+ * Resolve a sidebar/host session reference to a Group Chat room.
+ * Handles direct room UUIDs (`<roomId>`, `group:<roomId>`, `group-room:<roomId>`, `codex://groups/<roomId>`)
+ * as well as member thread IDs (`<threadId>`, `codex://threads/<threadId>`).
+ */
+export async function findGroupRoomBySessionRef(hostDataDir, rawSessionRef) {
+  if (typeof rawSessionRef !== "string" || !rawSessionRef.trim()) return null;
+  const directRoomId = extractRoomIdFromRef(rawSessionRef);
+  if (directRoomId) {
+    const directRoom = await getGroupRoom(hostDataDir, directRoomId);
+    if (directRoom) {
+      return { room: directRoom, member: null, matchedBy: "roomId" };
+    }
+  }
+  const byThread = await findGroupRoomByThreadId(hostDataDir, rawSessionRef);
+  if (byThread) {
+    return { room: byThread.room, member: byThread.member, matchedBy: "threadId" };
+  }
+  return null;
 }
 
 /** Resolve an agent/member reference (`memberId`, `@displayName`, `displayName`, `@handle`, `handle`) inside a room. */
@@ -570,6 +610,10 @@ function sanitizeStoredMessage(raw, maxExcerptLength = 280) {
         }))
     : [];
 
+  const mentionedMemberIds = Array.isArray(raw.mentionedMemberIds)
+    ? raw.mentionedMemberIds.filter((id) => typeof id === "string" && id.trim()).slice(0, 20)
+    : [];
+
   return {
     seq: raw.seq,
     messageId: typeof raw.messageId === "string" ? raw.messageId : null,
@@ -577,6 +621,7 @@ function sanitizeStoredMessage(raw, maxExcerptLength = 280) {
     senderMemberId: typeof raw.senderMemberId === "string" ? raw.senderMemberId : null,
     senderName,
     replyToSeq: Number.isInteger(raw.replyToSeq) && raw.replyToSeq > 0 ? raw.replyToSeq : null,
+    mentionedMemberIds,
     excerpt,
     attachments,
     createdAt: typeof raw.createdAt === "string" ? raw.createdAt : "",

@@ -5,9 +5,11 @@ import { formatMemberLabel, getRoomLeader, resolveMemberRef } from "./rooms.mjs"
 
 export const TASK_STATUSES = ["todo", "in_progress", "blocked", "done", "cancelled"];
 export const TASK_PRIORITIES = ["high", "normal", "low"];
+export const DISPATCH_STATES = ["none", "queued", "dispatched", "claimed"];
 export const MAX_TASKS_PER_BOARD = 200;
 export const MAX_TITLE_LENGTH = 200;
 export const MAX_NOTE_LENGTH = 500;
+export const MAX_DISPATCH_MESSAGE_LENGTH = 500;
 export const MAX_DETAIL_LENGTH = 8_000;
 export const MAX_ARTIFACTS = 12;
 export const MAX_BLOCKED_BY = 10;
@@ -207,6 +209,25 @@ function emptyBoard(scopeId) {
   };
 }
 
+function normalizeDispatchState(raw, fallback = "none") {
+  if (raw === undefined || raw === null || raw === "") return fallback;
+  if (typeof raw !== "string") return fallback;
+  const lower = raw.trim().toLowerCase();
+  return DISPATCH_STATES.includes(lower) ? lower : fallback;
+}
+
+function normalizeQueueReason(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return trimmed ? trimmed.slice(0, 64) : null;
+}
+
+function normalizeDispatchMessage(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return trimmed ? trimmed.slice(0, MAX_DISPATCH_MESSAGE_LENGTH) : null;
+}
+
 function sanitizeStoredTask(raw) {
   if (!raw || typeof raw !== "object") return null;
   const id = typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : randomUUID();
@@ -220,6 +241,15 @@ function sanitizeStoredTask(raw) {
   const updatedAt = typeof raw.updatedAt === "string" && raw.updatedAt ? raw.updatedAt : createdAt;
   const createdBy =
     typeof raw.createdBy === "string" && raw.createdBy.trim() ? raw.createdBy.trim() : "human";
+  const isTerminal = status === "done" || status === "cancelled";
+  const rawDispatchState = normalizeDispatchState(raw.dispatchState, "none");
+  const dispatchState = isTerminal
+    ? "none"
+    : status === "in_progress"
+      ? "claimed"
+      : rawDispatchState === "claimed"
+        ? "none"
+        : rawDispatchState;
   return {
     id,
     shortId,
@@ -237,7 +267,7 @@ function sanitizeStoredTask(raw) {
       typeof raw.assignedBy === "string" && raw.assignedBy.trim() ? raw.assignedBy.trim() : null,
     updatedBy:
       typeof raw.updatedBy === "string" && raw.updatedBy.trim() ? raw.updatedBy.trim() : createdBy,
-    needsHuman: raw.needsHuman === true,
+    needsHuman: isTerminal ? false : raw.needsHuman === true,
     progressNote:
       typeof raw.progressNote === "string" && raw.progressNote.trim()
         ? raw.progressNote.trim().slice(0, MAX_NOTE_LENGTH)
@@ -251,6 +281,27 @@ function sanitizeStoredTask(raw) {
       Number.isInteger(raw.sourceMessageSeq) && raw.sourceMessageSeq > 0
         ? raw.sourceMessageSeq
         : null,
+    dispatchState,
+    queueReason: dispatchState === "queued" ? normalizeQueueReason(raw.queueReason) : null,
+    queuedAt:
+      dispatchState === "queued" && typeof raw.queuedAt === "string" && raw.queuedAt
+        ? raw.queuedAt
+        : null,
+    queuedBy:
+      dispatchState === "queued" && typeof raw.queuedBy === "string" && raw.queuedBy.trim()
+        ? raw.queuedBy.trim()
+        : null,
+    dispatchMessage: normalizeDispatchMessage(raw.dispatchMessage),
+    dispatchedAt: typeof raw.dispatchedAt === "string" && raw.dispatchedAt ? raw.dispatchedAt : null,
+    dispatchMessageSeq:
+      Number.isInteger(raw.dispatchMessageSeq) && raw.dispatchMessageSeq > 0
+        ? raw.dispatchMessageSeq
+        : null,
+    dispatchAttempts:
+      Number.isInteger(raw.dispatchAttempts) && raw.dispatchAttempts >= 0
+        ? raw.dispatchAttempts
+        : 0,
+    claimedAt: typeof raw.claimedAt === "string" && raw.claimedAt ? raw.claimedAt : null,
     createdAt,
     updatedAt,
     completedAt: typeof raw.completedAt === "string" && raw.completedAt ? raw.completedAt : null,
@@ -356,6 +407,65 @@ export function findNewlyUnblockedTasks(tasks, completedShortId) {
   return unblocked;
 }
 
+/** Check whether a task is assigned to a specific member (by memberId, displayName, or handle). */
+export function isTaskAssignedToMember(task, member, room = null) {
+  if (!task || !member) return false;
+  if (task.assigneeMemberId && task.assigneeMemberId === member.memberId) return true;
+  if (!task.assignee) return false;
+  const resolved = resolveTaskAssigneeDisplay(task, room);
+  if (resolved.member && resolved.member.memberId === member.memberId) return true;
+  const norm = stripLeadingAt(task.assignee).toLowerCase();
+  if (!norm) return false;
+  return (
+    (member.displayName && norm === member.displayName.toLowerCase()) ||
+    (member.handle && norm === member.handle.toLowerCase())
+  );
+}
+
+/** Check whether a task has no assignee at all. */
+export function isTaskUnassigned(task) {
+  return !task?.assigneeMemberId && !stripLeadingAt(task?.assignee ?? "");
+}
+
+function claimableRank(task) {
+  const dispatchRank =
+    task.dispatchState === "queued" ? 0 : task.dispatchState === "dispatched" ? 1 : 2;
+  const prioRank = task.priority === "high" ? 0 : task.priority === "normal" ? 1 : 2;
+  return dispatchRank * 10 + prioRank;
+}
+
+/**
+ * Find pending claimable tasks on a board for a given member (or unassigned board pool).
+ * Returns tasks separated into:
+ * - `assignedReady`: todo tasks assigned to this member whose dependencies are satisfied
+ * - `assignedWaitingDeps`: todo tasks assigned to this member still waiting on prerequisites
+ * - `unassignedReady`: todo unassigned tasks whose dependencies are satisfied
+ */
+export function findClaimableTasksForMember(tasks, member, room = null) {
+  const byShortId = new Map(tasks.map((t) => [t.shortId, t]));
+  const assignedReady = [];
+  const assignedWaitingDeps = [];
+  const unassignedReady = [];
+
+  for (const task of tasks) {
+    if (task.status !== "todo") continue;
+    const depState = computeTaskDependencyState(task, byShortId);
+    if (member && isTaskAssignedToMember(task, member, room)) {
+      if (depState.ready) assignedReady.push(task);
+      else assignedWaitingDeps.push(task);
+    } else if (isTaskUnassigned(task)) {
+      if (depState.ready) unassignedReady.push(task);
+    }
+  }
+
+  const cmp = (a, b) => claimableRank(a) - claimableRank(b) || a.shortId - b.shortId;
+  assignedReady.sort(cmp);
+  assignedWaitingDeps.sort(cmp);
+  unassignedReady.sort(cmp);
+
+  return { assignedReady, assignedWaitingDeps, unassignedReady };
+}
+
 export function summarizeBoardCounts(tasks) {
   let todo = 0;
   let inProgress = 0;
@@ -364,6 +474,9 @@ export function summarizeBoardCounts(tasks) {
   let cancelled = 0;
   let needsHuman = 0;
   let highPriorityOpen = 0;
+  let queued = 0;
+  let dispatchedPending = 0;
+  let unassignedOpen = 0;
   for (const task of tasks) {
     if (task.status === "todo") todo++;
     else if (task.status === "in_progress") inProgress++;
@@ -373,6 +486,9 @@ export function summarizeBoardCounts(tasks) {
     const isOpen = task.status !== "done" && task.status !== "cancelled";
     if (isOpen && task.needsHuman) needsHuman++;
     if (isOpen && task.priority === "high") highPriorityOpen++;
+    if (isOpen && task.dispatchState === "queued") queued++;
+    if (task.status === "todo" && task.dispatchState === "dispatched") dispatchedPending++;
+    if (isOpen && isTaskUnassigned(task)) unassignedOpen++;
   }
   return {
     total: tasks.length,
@@ -384,6 +500,9 @@ export function summarizeBoardCounts(tasks) {
     cancelled,
     needsHuman,
     highPriorityOpen,
+    queued,
+    dispatchedPending,
+    unassignedOpen,
   };
 }
 
@@ -408,7 +527,7 @@ export function formatBoardMarkdownBrief(board, room = null, options = {}) {
     modeTags.push("RELAY PAUSED");
   }
   const modeSegment = modeTags.length > 0 ? ` [${modeTags.join(" · ")}]` : "";
-  const header = `### Task Board: ${title}${modeSegment} · v${board.boardVersion} (${counts.inProgress} in_progress, ${counts.blocked} blocked, ${counts.todo} todo, ${counts.done} done${counts.needsHuman > 0 ? `, ${counts.needsHuman} needs_human` : ""})`;
+  const header = `### Task Board: ${title}${modeSegment} · v${board.boardVersion} (${counts.inProgress} in_progress, ${counts.blocked} blocked, ${counts.todo} todo${counts.queued > 0 ? `, ${counts.queued} queued` : ""}, ${counts.done} done${counts.needsHuman > 0 ? `, ${counts.needsHuman} needs_human` : ""})`;
   if (board.tasks.length === 0) {
     return `${header}\n_(No tasks yet)_`;
   }
@@ -420,6 +539,11 @@ export function formatBoardMarkdownBrief(board, room = null, options = {}) {
     }
     if (task.needsHuman && task.status !== "done" && task.status !== "cancelled") {
       parts.push("`NEEDS_HUMAN`");
+    }
+    if (task.status === "todo" && task.dispatchState === "queued") {
+      parts.push(task.queueReason ? `[queued:${task.queueReason}]` : "[queued]");
+    } else if (task.status === "todo" && task.dispatchState === "dispatched") {
+      parts.push(task.dispatchMessageSeq ? `[dispatched #${task.dispatchMessageSeq}]` : "[dispatched]");
     }
     parts.push(task.title);
 
@@ -661,6 +785,15 @@ export class TaskBoardStore {
       const now = new Date().toISOString();
       const shortId = board.nextShortId;
       const blockedBy = normalizeBlockedByList(input.blockedBy, shortId);
+      const isTerminal = status === "done" || status === "cancelled";
+      const requestedDispatch = normalizeDispatchState(input.dispatchState, "none");
+      const dispatchState = isTerminal
+        ? "none"
+        : status === "in_progress"
+          ? "claimed"
+          : requestedDispatch === "claimed"
+            ? "none"
+            : requestedDispatch;
       const task = {
         id: randomUUID(),
         shortId,
@@ -673,12 +806,25 @@ export class TaskBoardStore {
         createdBy: actor,
         assignedBy: assignee ? actor : null,
         updatedBy: actor,
-        needsHuman:
-          status === "done" || status === "cancelled" ? false : input.needsHuman === true,
+        needsHuman: isTerminal ? false : input.needsHuman === true,
         progressNote,
         detail,
         artifacts,
         sourceMessageSeq,
+        dispatchState,
+        queueReason: dispatchState === "queued" ? normalizeQueueReason(input.queueReason) : null,
+        queuedAt: dispatchState === "queued" ? now : null,
+        queuedBy: dispatchState === "queued" ? actor : null,
+        dispatchMessage: normalizeDispatchMessage(input.dispatchMessage),
+        dispatchedAt: dispatchState === "dispatched" ? now : null,
+        dispatchMessageSeq:
+          dispatchState === "dispatched" &&
+          Number.isInteger(input.dispatchMessageSeq) &&
+          input.dispatchMessageSeq > 0
+            ? input.dispatchMessageSeq
+            : null,
+        dispatchAttempts: dispatchState === "dispatched" ? 1 : 0,
+        claimedAt: status === "in_progress" ? now : null,
         createdAt: now,
         updatedAt: now,
         completedAt: status === "done" ? now : null,
@@ -728,10 +874,23 @@ export class TaskBoardStore {
       if (patch.status !== undefined) {
         const status = normalizeStatus(patch.status);
         if (status !== next.status) {
+          const nowIso = new Date().toISOString();
           next.status = status;
-          next.completedAt = status === "done" ? new Date().toISOString() : null;
+          next.completedAt = status === "done" ? nowIso : null;
           if (status === "done" || status === "cancelled") {
             next.needsHuman = false;
+            next.dispatchState = "none";
+            next.queueReason = null;
+            next.queuedAt = null;
+            next.queuedBy = null;
+          } else if (status === "in_progress") {
+            next.dispatchState = "claimed";
+            next.queueReason = null;
+            next.queuedAt = null;
+            next.queuedBy = null;
+            if (!next.claimedAt) next.claimedAt = nowIso;
+          } else if (status === "todo" && next.dispatchState === "claimed") {
+            next.dispatchState = "none";
           }
           changed = true;
         }
@@ -775,8 +934,83 @@ export class TaskBoardStore {
           next.assignee = rawAssignee;
           next.assigneeMemberId = rawMemberId;
           next.assignedBy = rawAssignee ? actor : null;
+          // Reassigning a previously dispatched task clears stale dispatch receipt
+          if (next.dispatchState === "dispatched") {
+            next.dispatchState = "none";
+            next.dispatchedAt = null;
+            next.dispatchMessageSeq = null;
+          }
           changed = true;
         }
+      }
+
+      if (patch.dispatchState !== undefined || patch.recordDispatch === true) {
+        const isTerminal = next.status === "done" || next.status === "cancelled";
+        const desired = normalizeDispatchState(
+          patch.dispatchState ?? (patch.recordDispatch === true ? "dispatched" : next.dispatchState),
+          next.dispatchState,
+        );
+        const resolvedDispatch = isTerminal
+          ? "none"
+          : next.status === "in_progress"
+            ? "claimed"
+            : desired;
+        const forceRecordDispatch = patch.recordDispatch === true && resolvedDispatch === "dispatched";
+        if (resolvedDispatch !== next.dispatchState || forceRecordDispatch) {
+          const nowIso = new Date().toISOString();
+          next.dispatchState = resolvedDispatch;
+          if (resolvedDispatch === "queued") {
+            next.queuedAt = typeof patch.queuedAt === "string" && patch.queuedAt ? patch.queuedAt : nowIso;
+            next.queuedBy = actor;
+            next.queueReason = normalizeQueueReason(patch.queueReason);
+          } else if (resolvedDispatch === "dispatched") {
+            next.queuedAt = null;
+            next.queuedBy = null;
+            next.queueReason = null;
+            next.dispatchedAt = nowIso;
+            next.dispatchAttempts = (next.dispatchAttempts ?? 0) + 1;
+            if (Number.isInteger(patch.dispatchMessageSeq) && patch.dispatchMessageSeq > 0) {
+              next.dispatchMessageSeq = patch.dispatchMessageSeq;
+            }
+          } else if (resolvedDispatch === "claimed") {
+            next.queuedAt = null;
+            next.queuedBy = null;
+            next.queueReason = null;
+            if (!next.claimedAt) next.claimedAt = nowIso;
+          } else {
+            next.queuedAt = null;
+            next.queuedBy = null;
+            next.queueReason = null;
+          }
+          changed = true;
+        }
+      }
+
+      if (patch.queueReason !== undefined && next.dispatchState === "queued") {
+        const reason = normalizeQueueReason(patch.queueReason);
+        if (reason !== next.queueReason) {
+          next.queueReason = reason;
+          changed = true;
+        }
+      }
+
+      if (patch.dispatchMessage !== undefined) {
+        const msg = patch.dispatchMessage === null ? null : normalizeDispatchMessage(patch.dispatchMessage);
+        if (msg !== next.dispatchMessage) {
+          next.dispatchMessage = msg;
+          changed = true;
+        }
+      }
+
+      if (
+        patch.dispatchMessageSeq !== undefined &&
+        next.dispatchState === "dispatched" &&
+        Number.isInteger(patch.dispatchMessageSeq) &&
+        patch.dispatchMessageSeq > 0 &&
+        patch.dispatchMessageSeq !== next.dispatchMessageSeq
+      ) {
+        next.dispatchMessageSeq = patch.dispatchMessageSeq;
+        changed = true;
       }
 
       if (patch.needsHuman !== undefined) {
@@ -861,6 +1095,165 @@ export class TaskBoardStore {
           ? findNewlyUnblockedTasks(board.tasks, next.shortId)
           : [];
       return { board, task: next, changed: true, newlyUnblocked };
+    });
+  }
+
+  /**
+   * Atomically claim a task inside the per-board lock to prevent multi-agent race conditions.
+   * - If `selector` is provided: validates task status, ownership, and dependency readiness.
+   * - If `selector` is omitted: claims the highest-priority ready `todo` task assigned to the
+   *   claimer (or an unassigned ready task when `allowUnassigned === true`).
+   */
+  async claimTask(rawScopeId, options = {}) {
+    const scopeId = validateScopeId(rawScopeId);
+    const claimerName =
+      typeof options.claimerName === "string" && stripLeadingAt(options.claimerName)
+        ? stripLeadingAt(options.claimerName)
+        : "";
+    const claimerMemberId =
+      typeof options.claimerMemberId === "string" && options.claimerMemberId.trim()
+        ? options.claimerMemberId.trim()
+        : null;
+    if (!claimerName && !claimerMemberId) {
+      throw new Error("Claimer identity (actor, you, or threadId) is required to claim a task.");
+    }
+    const room = options.room ?? null;
+    const claimerMember =
+      options.claimerMember ??
+      (room && claimerMemberId
+        ? room.members.find((m) => m.memberId === claimerMemberId) ?? null
+        : room && claimerName
+          ? resolveMemberRef(room, claimerName)
+          : null);
+    const effectiveName = claimerMember ? formatMemberLabel(claimerMember) : claimerName;
+    const effectiveMemberId = claimerMember?.memberId ?? claimerMemberId ?? null;
+    const allowUnassigned = options.allowUnassigned === true;
+    const force = options.force === true;
+    const selector = options.selector;
+
+    return this.#withLock(scopeId, async () => {
+      const board = await this.#readUnlocked(scopeId);
+      const byShortId = new Map(board.tasks.map((item) => [item.shortId, item]));
+      let idx = -1;
+
+      if (selector !== undefined && selector !== null && String(selector).trim() !== "") {
+        idx = resolveTaskIndex(board.tasks, selector);
+        if (idx === -1) {
+          throw new Error(`Task not found: ${String(selector)}`);
+        }
+        const candidate = board.tasks[idx];
+        if (candidate.status === "done" || candidate.status === "cancelled") {
+          throw new Error(`Task #${candidate.shortId} is already ${candidate.status} and cannot be claimed.`);
+        }
+        const alreadyMine =
+          (effectiveMemberId && candidate.assigneeMemberId === effectiveMemberId) ||
+          (effectiveName &&
+            candidate.assignee &&
+            stripLeadingAt(candidate.assignee).toLowerCase() === effectiveName.toLowerCase());
+        if (candidate.status === "in_progress") {
+          if (alreadyMine) {
+            return {
+              claimed: true,
+              alreadyClaimed: true,
+              board,
+              task: candidate,
+              remainingAssignedReady: findClaimableTasksForMember(
+                board.tasks,
+                claimerMember ?? { memberId: effectiveMemberId, displayName: effectiveName, handle: effectiveName },
+                room,
+              ).assignedReady,
+            };
+          }
+          if (!force) {
+            const owner = resolveTaskAssigneeDisplay(candidate, room).name ?? "another teammate";
+            throw new Error(
+              `Task #${candidate.shortId} is already in_progress by ${owner}. Pass force: true only if taking over intentionally.`,
+            );
+          }
+        }
+        if (candidate.status === "blocked" && !force) {
+          throw new Error(
+            `Task #${candidate.shortId} is currently blocked${candidate.progressNote ? ` (${candidate.progressNote})` : ""}. Unblock it or pass force: true to claim.`,
+          );
+        }
+        if (!isTaskUnassigned(candidate) && !alreadyMine && !force) {
+          const owner = resolveTaskAssigneeDisplay(candidate, room).name ?? candidate.assignee;
+          throw new Error(
+            `Task #${candidate.shortId} is assigned to ${owner}. Ask the leader to reassign or pass force: true to take over.`,
+          );
+        }
+        const depState = computeTaskDependencyState(candidate, byShortId);
+        if (!depState.ready && !force) {
+          const waits = [...depState.pendingDeps.map((n) => `#${n}`), ...depState.textDeps].join("; ");
+          throw new Error(
+            `Task #${candidate.shortId} is waiting on prerequisites (${waits}) and is not ready to claim yet.`,
+          );
+        }
+      } else {
+        const lookupMember = claimerMember ?? {
+          memberId: effectiveMemberId,
+          displayName: effectiveName,
+          handle: effectiveName,
+        };
+        const { assignedReady, assignedWaitingDeps, unassignedReady } = findClaimableTasksForMember(
+          board.tasks,
+          lookupMember,
+          room,
+        );
+        const picked = assignedReady[0] ?? (allowUnassigned ? unassignedReady[0] : null) ?? null;
+        if (!picked) {
+          return {
+            claimed: false,
+            alreadyClaimed: false,
+            board,
+            task: null,
+            waitingDepsTasks: assignedWaitingDeps,
+            unassignedReadyCount: unassignedReady.length,
+            remainingAssignedReady: [],
+          };
+        }
+        idx = board.tasks.findIndex((item) => item.id === picked.id);
+      }
+
+      const current = board.tasks[idx];
+      const now = new Date().toISOString();
+      const next = {
+        ...current,
+        status: "in_progress",
+        assignee: effectiveName || current.assignee,
+        assigneeMemberId: effectiveMemberId ?? current.assigneeMemberId,
+        assignedBy: current.assignedBy ?? effectiveName,
+        updatedBy: effectiveName || "agent",
+        dispatchState: "claimed",
+        queueReason: null,
+        queuedAt: null,
+        queuedBy: null,
+        claimedAt: now,
+        updatedAt: now,
+      };
+      if (typeof options.progressNote === "string" && options.progressNote.trim()) {
+        next.progressNote = options.progressNote.trim().slice(0, MAX_NOTE_LENGTH);
+      }
+      board.tasks[idx] = next;
+      board.boardVersion += 1;
+      board.updatedAt = now;
+      await atomicWriteJson(this.#filePath(scopeId), board);
+
+      const lookupMember = claimerMember ?? {
+        memberId: effectiveMemberId,
+        displayName: effectiveName,
+        handle: effectiveName,
+      };
+      const remaining = findClaimableTasksForMember(board.tasks, lookupMember, room);
+      return {
+        claimed: true,
+        alreadyClaimed: false,
+        board,
+        task: next,
+        remainingAssignedReady: remaining.assignedReady,
+        waitingDepsTasks: remaining.assignedWaitingDeps,
+        unassignedReadyCount: remaining.unassignedReady.length,
+      };
     });
   }
 

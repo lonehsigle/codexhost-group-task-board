@@ -1,6 +1,10 @@
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import {
+  GroupTaskDispatcher,
+  listIdleCandidates,
+} from "./dispatcher.mjs";
+import {
   formatMemberLabel,
   getRoomLeader,
   listGroupRooms,
@@ -11,7 +15,11 @@ import {
 } from "./rooms.mjs";
 import {
   computeTaskDependencyState,
+  DISPATCH_STATES,
+  findClaimableTasksForMember,
   formatBoardMarkdownBrief,
+  isTaskAssignedToMember,
+  isTaskUnassigned,
   resolveActorDisplay,
   resolveTaskAssigneeDisplay,
   stripLeadingAt,
@@ -23,7 +31,7 @@ import {
 
 const SERVER_INFO = {
   name: "codexhost-group-task-board",
-  version: "1.1.1",
+  version: "1.2.0",
 };
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-03-26", "2024-11-05", "2025-06-18"]);
 const MAX_BODY_BYTES = 1024 * 1024;
@@ -132,6 +140,19 @@ export const MCP_TOOL_DEFINITIONS = [
           type: "boolean",
           description: "If true, only return open tasks flagged as needing human decision/help.",
         },
+        dispatchState: {
+          type: "string",
+          enum: DISPATCH_STATES,
+          description: "Optional filter by dispatch/queue state (none, queued, dispatched, claimed).",
+        },
+        claimableOnly: {
+          type: "boolean",
+          description: "If true, only return todo tasks whose blockedBy prerequisites are all satisfied.",
+        },
+        unassignedOnly: {
+          type: "boolean",
+          description: "If true, only return unassigned tasks in the shared board pool.",
+        },
         includeDone: {
           type: "boolean",
           description: "Include done/cancelled tasks (default true).",
@@ -209,6 +230,16 @@ export const MCP_TOOL_DEFINITIONS = [
           minimum: 1,
           description: "Optional originating group chat message #seq.",
         },
+        dispatch: {
+          type: "string",
+          enum: ["none", "auto", "queue", "now"],
+          description:
+            "Optional dispatch behavior: 'none' (default, board only), 'auto' (dispatch via @mention if assignee is idle & deps ready, else safely queue on board until member becomes idle), 'queue' (hold in board claim queue for auto-dispatch when idle), or 'now' (send @mention immediately).",
+        },
+        dispatchMessage: {
+          type: "string",
+          description: "Optional custom handoff/dispatch note used when dispatching to the member.",
+        },
       },
       required: ["title"],
       additionalProperties: false,
@@ -261,6 +292,72 @@ export const MCP_TOOL_DEFINITIONS = [
           items: ARTIFACT_ITEMS_SCHEMA,
         },
         sourceMessageSeq: { type: ["integer", "null"] },
+      },
+      required: ["task"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "group_task_claim",
+    description:
+      "Atomically claim a ready todo task and move it to in_progress (prevents race conditions between teammates). Pass 'task' to claim a specific item, or omit 'task' to auto-claim your highest-priority queued/assigned ready task (set allowUnassigned: true to fall back to unassigned pool tasks).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...ROOM_LOCATOR_PROPERTIES,
+        task: {
+          type: "string",
+          description: "Optional task UUID, '#1', or '1'. Omit to auto-claim the next ready task assigned to you.",
+        },
+        actor: {
+          type: "string",
+          description: "Caller displayName/handle/memberId claiming the task (optional if threadId or you is provided).",
+        },
+        allowUnassigned: {
+          type: "boolean",
+          description: "When omitting 'task' and no assigned tasks are ready, also allow claiming an unassigned ready task (default false).",
+        },
+        force: {
+          type: "boolean",
+          description: "Force-claim even if assigned to another teammate or prerequisites are pending (default false).",
+        },
+        progressNote: {
+          type: "string",
+          description: "Optional initial progress note recorded upon claiming.",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "group_task_dispatch",
+    description:
+      "Dispatch or queue a board task for a group teammate. In 'auto' mode (default), sends a canonical @mention in Group Chat if the assignee is active & idle with all prerequisites satisfied, or safely queues the task on the board when the member is currently working/waiting/muted or prerequisites are pending—so the board auto-dispatches once they become idle.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...ROOM_LOCATOR_PROPERTIES,
+        task: {
+          type: "string",
+          description: "Task UUID, '#1', or '1'.",
+        },
+        assignee: {
+          type: ["string", "null"],
+          description: "Optional new assignee displayName/handle/memberId/'leader' to assign or reassign before dispatching.",
+        },
+        mode: {
+          type: "string",
+          enum: ["auto", "queue", "now", "cancel"],
+          description: "'auto' (dispatch if idle else queue, default), 'queue' (hold in board queue until idle), 'now' (force immediate @mention), or 'cancel' (remove from queue).",
+        },
+        message: {
+          type: "string",
+          description: "Optional custom dispatch instruction sent to the teammate.",
+        },
+        actor: {
+          type: "string",
+          description: "Caller identity recorded as dispatcher.",
+        },
       },
       required: ["task"],
       additionalProperties: false,
@@ -363,26 +460,73 @@ function writeJson(res, statusCode, payload, extraHeaders = {}) {
   res.end(body);
 }
 
-function buildLeaderGuidance(room, callerMember) {
+const AUTO_COLLAB_TOOL_NAMES = new Set(["group_task_claim", "group_task_dispatch"]);
+
+export function getMcpToolDefinitions(autoCollabEnabled = false) {
+  if (autoCollabEnabled) {
+    return MCP_TOOL_DEFINITIONS;
+  }
+  return MCP_TOOL_DEFINITIONS.filter((tool) => !AUTO_COLLAB_TOOL_NAMES.has(tool.name)).map((tool) => {
+    if (tool.name === "group_task_list") {
+      const { dispatchState: _ds, claimableOnly: _co, unassignedOnly: _uo, ...restProps } =
+        tool.inputSchema.properties;
+      return {
+        ...tool,
+        inputSchema: {
+          ...tool.inputSchema,
+          properties: restProps,
+        },
+      };
+    }
+    if (tool.name === "group_task_create") {
+      const { dispatch: _d, dispatchMessage: _dm, ...restProps } = tool.inputSchema.properties;
+      return {
+        ...tool,
+        inputSchema: {
+          ...tool.inputSchema,
+          properties: restProps,
+        },
+      };
+    }
+    return tool;
+  });
+}
+
+function buildLeaderGuidance(room, callerMember, autoCollabEnabled = false) {
   if (!room) return null;
   const leader = getRoomLeader(room);
+  if (!autoCollabEnabled) {
+    if (!leader) {
+      return "Peer-to-peer mode (manual collaboration): teammates coordinate directly in Group Chat and update the shared task board. Use plain names without '@' in status summaries; write '@Name' only when waking the next actor.";
+    }
+    const leaderName = formatMemberLabel(leader);
+    if (callerMember && callerMember.memberId === leader.memberId) {
+      return `Leader mode (manual collaboration): you (${leaderName}) are the room leader. Break down tasks on the board with blockedBy for ordered steps, assign owners, and @mention members in Group Chat when ready.`;
+    }
+    if (leader.status === "muted") {
+      return `Leader mode (manual collaboration): ${leaderName} is the room leader (currently muted). Update your tasks on the board and post a concise status without @mentioning other teammates.`;
+    }
+    return `Leader mode (manual collaboration): ${leaderName} is the room leader. Update the board as you work and only @mention ${leaderName} for handoff/review—never @mention other non-leader teammates (use [[NO_REPLY]] if no reply is needed).`;
+  }
   if (!leader) {
-    return "Peer-to-peer mode: any active teammate can coordinate directly. Use plain names without '@' when reporting status; write '@Name' only when you need that teammate to act next.";
+    return "Peer-to-peer mode: call group_task_claim to atomically claim ready work (use group_task_dispatch mode='auto' to queue tasks for busy teammates until idle). Use plain names without '@' in status summaries; write '@Name' only when waking the next actor.";
   }
   const leaderName = formatMemberLabel(leader);
   if (callerMember && callerMember.memberId === leader.memberId) {
-    return `Leader mode: you (${leaderName}) are the room leader. Break down tasks on the board, use blockedBy for ordered steps, and only @mention the teammate who should act now.`;
+    return `Leader mode: you (${leaderName}) are the room leader. Break down tasks on the board with blockedBy for ordered steps. If a teammate is currently working/waiting and cannot claim new work immediately, create/dispatch their task with dispatch='queue' or group_task_dispatch(mode='auto') so it sits cleanly on the board and auto-dispatches once they finish—or reassign to an idle teammate.`;
   }
   if (leader.status === "muted") {
-    return `Leader mode: ${leaderName} is the room leader (currently muted). Update the task board and post a concise status without @mentioning other teammates.`;
+    return `Leader mode: ${leaderName} is the room leader (currently muted). Claim your ready tasks via group_task_claim, update the board on completion (checking nextClaimableForActor), and post a concise status without @mentioning other teammates.`;
   }
-  return `Leader mode: ${leaderName} is the room leader. Update your task status on the board and only @mention ${leaderName} when handoff/review is needed—do not @mention other non-leader teammates (use [[NO_REPLY]] if no reply is needed).`;
+  return `Leader mode: ${leaderName} is the room leader. Call group_task_claim before starting queued work; when done, call group_task_update(status='done') and check returned nextClaimableForActor for queued follow-up tasks assigned to you. Only @mention ${leaderName} for handoff/review—never @mention other non-leader teammates (use [[NO_REPLY]] if no reply is needed).`;
 }
 
 export class McpTaskServer {
   #store;
   #hostDataDir;
   #bridge;
+  #dispatcher;
+  #isAutoCollabEnabled;
   #server = null;
   #port = 0;
   #token = "";
@@ -392,10 +536,17 @@ export class McpTaskServer {
   #httpSessions = new Set();
   #lifecycleQueue = Promise.resolve();
 
-  constructor({ store, hostDataDir, bridge = null }) {
+  constructor({ store, hostDataDir, bridge = null, dispatcher = null, isAutoCollabEnabled = null }) {
     this.#store = store;
     this.#hostDataDir = hostDataDir;
     this.#bridge = bridge;
+    this.#dispatcher =
+      dispatcher ??
+      (bridge ? new GroupTaskDispatcher({ store, hostDataDir, bridge, getAutoDispatchEnabled: () => false }) : null);
+    this.#isAutoCollabEnabled =
+      typeof isAutoCollabEnabled === "function"
+        ? isAutoCollabEnabled
+        : () => Boolean(this.#dispatcher?.getStatus?.().enabled);
   }
 
   getStatus() {
@@ -411,7 +562,24 @@ export class McpTaskServer {
       startedAt: running ? this.#startedAt : null,
       error: this.#error,
       activeSseSessions: this.#sseClients.size,
+      collaborationMode: this.#isAutoCollabEnabled() ? "auto_dispatch" : "manual",
     });
+  }
+
+  notifyToolsChanged() {
+    const payload = JSON.stringify({
+      jsonrpc: "2.0",
+      method: "notifications/tools/list_changed",
+    });
+    for (const client of this.#sseClients.values()) {
+      if (!client.res.writableEnded && !client.res.destroyed) {
+        try {
+          client.res.write(`event: message\ndata: ${payload}\n\n`);
+        } catch {
+          // ignore closed socket
+        }
+      }
+    }
   }
 
   #runLifecycle(fn) {
@@ -550,6 +718,7 @@ export class McpTaskServer {
 
   async #executeTool(name, rawArgs) {
     const args = rawArgs && typeof rawArgs === "object" ? rawArgs : {};
+    const autoCollabEnabled = Boolean(this.#isAutoCollabEnabled());
 
     if (name === "group_rooms_list") {
       const rooms = await listGroupRooms(this.#hostDataDir);
@@ -560,6 +729,10 @@ export class McpTaskServer {
           const board = await this.#store.getBoard(room.roomId);
           const counts = summarizeBoardCounts(board.tasks);
           const leader = getRoomLeader(room);
+          const activeMembers = room.members.filter((m) => m.status !== "removed");
+          const idleMembersCount = activeMembers.filter(
+            (m) => m.status === "active" && (m.runtimeState ?? "idle") === "idle",
+          ).length;
           return {
             roomId: room.roomId,
             title: room.title,
@@ -579,21 +752,22 @@ export class McpTaskServer {
             memoryVersion: room.memoryVersion,
             boardVersion: board.boardVersion,
             counts,
-            liveActivity: room.liveActivity ?? { runningCount: 0, waitingCount: 0 },
-            members: room.members
-              .filter((m) => m.status !== "removed")
-              .map((m) => ({
-                memberId: m.memberId,
-                displayName: m.displayName,
-                handle: m.handle,
-                status: m.status,
-                isLeader: m.isLeader,
-                roleName: m.roleName,
-                note: m.note,
-                harnessId: m.harnessId,
-                runtimeState: m.runtimeState ?? "idle",
-                pendingKind: m.pendingKind ?? null,
-              })),
+            liveActivity: {
+              ...(room.liveActivity ?? { runningCount: 0, waitingCount: 0 }),
+              idleCount: idleMembersCount,
+            },
+            members: activeMembers.map((m) => ({
+              memberId: m.memberId,
+              displayName: m.displayName,
+              handle: m.handle,
+              status: m.status,
+              isLeader: m.isLeader,
+              roleName: m.roleName,
+              note: m.note,
+              harnessId: m.harnessId,
+              runtimeState: m.runtimeState ?? "idle",
+              pendingKind: m.pendingKind ?? null,
+            })),
           };
         }),
       );
@@ -613,6 +787,7 @@ export class McpTaskServer {
                 .join(", ");
               const badges = [];
               if (item.leader) badges.push(`leader:${item.leader.displayName}`);
+              if (autoCollabEnabled && item.counts.queued > 0) badges.push(`queued:${item.counts.queued}`);
               if (item.relayPaused) badges.push("RELAY_PAUSED");
               if (item.counts.needsHuman > 0) badges.push(`NEEDS_HUMAN:${item.counts.needsHuman}`);
               return `- **${item.title}** (\`${item.roomId}\`) · open:${item.counts.open}${badges.length > 0 ? ` · ${badges.join(" · ")}` : ""} · members: ${memberNames || "none"}`;
@@ -629,7 +804,7 @@ export class McpTaskServer {
       const board = await this.#store.getBoard(scopeId);
       const counts = summarizeBoardCounts(board.tasks);
       const brief = formatBoardMarkdownBrief(board, room);
-      const guidance = buildLeaderGuidance(room, callerMember);
+      const guidance = buildLeaderGuidance(room, callerMember, autoCollabEnabled);
       const memoryInfo =
         room && args.includeMemory === true
           ? await readGroupMemoryInfo(this.#hostDataDir, room.roomId, room)
@@ -644,9 +819,37 @@ export class McpTaskServer {
           : [];
 
       const activeMembers = (room?.members ?? []).filter((m) => m.status !== "removed");
+      const memberWorkload = new Map();
+      for (const m of activeMembers) {
+        let inProgressCount = 0;
+        let queuedCount = 0;
+        let todoCount = 0;
+        for (const task of board.tasks) {
+          if (task.status === "done" || task.status === "cancelled") continue;
+          if (!isTaskAssignedToMember(task, m, room)) continue;
+          if (task.status === "in_progress") inProgressCount += 1;
+          else if (task.status === "todo") {
+            todoCount += 1;
+            if (task.dispatchState === "queued") queuedCount += 1;
+          }
+        }
+        memberWorkload.set(m.memberId, { inProgressCount, queuedCount, todoCount });
+      }
+
+      const claimableForCaller = autoCollabEnabled
+        ? callerMember
+          ? findClaimableTasksForMember(board.tasks, callerMember, room)
+          : findClaimableTasksForMember(board.tasks, null, room)
+        : { assignedReady: [], assignedWaitingDeps: [], unassignedReady: [] };
+      const queuedTasks = autoCollabEnabled
+        ? board.tasks.filter((t) => t.status === "todo" && t.dispatchState === "queued")
+        : [];
+      const idleCandidates = listIdleCandidates(room, callerMember?.memberId ?? null);
+
       const lines = [
         `## Group Room Context: ${room ? room.title : scopeId}`,
         `- **Scope / Room ID**: \`${scopeId}\` (matched by ${matchedBy})`,
+        `- **Collaboration Mode**: ${autoCollabEnabled ? "Auto-Dispatch Collaboration (ON)" : "Manual Collaboration (default)"}`,
       ];
       if (room) {
         const leader = getRoomLeader(room);
@@ -656,19 +859,44 @@ export class McpTaskServer {
         if (guidance) lines.push(`- **Collaboration rule**: ${guidance}`);
         if (activeMembers.length > 0) {
           lines.push(
-            "- **Roster (plain names without '@')**:",
+            "- **Roster & Live Workload (plain names without '@')**:",
             ...activeMembers.map((m) => {
+              const wl = memberWorkload.get(m.memberId) ?? { inProgressCount: 0, queuedCount: 0, todoCount: 0 };
               const flags = [];
               if (m.isLeader) flags.push("leader");
               if (m.status === "muted") flags.push("muted");
               if (m.runtimeState === "running") flags.push("working");
               else if (m.runtimeState === "waiting") flags.push(`waiting:${m.pendingKind || "human"}`);
+              else flags.push("idle");
+              if (wl.inProgressCount > 0) flags.push(`in_progress:${wl.inProgressCount}`);
+              if (autoCollabEnabled && wl.queuedCount > 0) flags.push(`queued:${wl.queuedCount}`);
+              else if (wl.todoCount > 0) flags.push(`todo:${wl.todoCount}`);
               const roleStr = m.roleName ? ` (${m.roleName})` : "";
               const noteStr = m.note ? ` — ${m.note}` : "";
-              return `  - ${m.displayName}${roleStr}${flags.length > 0 ? ` [${flags.join(", ")}]` : ""}${noteStr}`;
+              return `  - ${m.displayName}${roleStr} [${flags.join(", ")}]${noteStr}`;
             }),
           );
         }
+      }
+      if (autoCollabEnabled && callerMember && claimableForCaller.assignedReady.length > 0) {
+        lines.push(
+          "",
+          `### Ready Tasks Assigned to You (${callerMember.displayName}) — Call \`group_task_claim\` to Start`,
+          ...claimableForCaller.assignedReady.map(
+            (t) =>
+              `- **#${t.shortId}**${t.priority === "high" ? " `HIGH`" : ""}${t.dispatchState === "queued" ? " [queued]" : t.dispatchState === "dispatched" ? " [dispatched]" : ""} ${t.title}${t.progressNote ? ` — ${t.progressNote}` : ""}`,
+          ),
+        );
+      }
+      if (autoCollabEnabled && queuedTasks.length > 0) {
+        lines.push(
+          "",
+          `### Queued Board Tasks Waiting for Claim / Idle Dispatch (${queuedTasks.length})`,
+          ...queuedTasks.map((t) => {
+            const { name } = resolveTaskAssigneeDisplay(t, room);
+            return `- **#${t.shortId}** ${t.title} (${name ?? "unassigned"}${t.queueReason ? `, reason:${t.queueReason}` : ""})`;
+          }),
+        );
       }
       lines.push("", brief);
       if (memoryInfo && memoryInfo.exists) {
@@ -692,11 +920,30 @@ export class McpTaskServer {
         structured: {
           scopeId,
           matchedBy,
-          room,
+          collaborationMode: autoCollabEnabled ? "auto_dispatch" : "manual",
+          autoCollabEnabled,
+          room: room
+            ? {
+                ...room,
+                members: room.members.map((m) => ({
+                  ...m,
+                  workload: memberWorkload.get(m.memberId) ?? {
+                    inProgressCount: 0,
+                    queuedCount: 0,
+                    todoCount: 0,
+                  },
+                })),
+              }
+            : null,
           callerMember,
           guidance,
           boardVersion: board.boardVersion,
           counts,
+          yourClaimableTasks: claimableForCaller.assignedReady,
+          yourWaitingDepsTasks: claimableForCaller.assignedWaitingDeps,
+          unassignedReadyTasks: claimableForCaller.unassignedReady,
+          queuedTasks,
+          idleCandidates,
           brief,
           memory: memoryInfo,
           recentMessages,
@@ -706,6 +953,7 @@ export class McpTaskServer {
 
     if (name === "group_task_list") {
       const board = await this.#store.getBoard(scopeId);
+      const byShortId = new Map(board.tasks.map((t) => [t.shortId, t]));
       let tasks = [...board.tasks];
       if (args.includeDone === false) {
         tasks = tasks.filter((t) => t.status !== "done" && t.status !== "cancelled");
@@ -716,10 +964,21 @@ export class McpTaskServer {
       if (typeof args.priority === "string" && args.priority) {
         tasks = tasks.filter((t) => t.priority === args.priority);
       }
+      if (typeof args.dispatchState === "string" && args.dispatchState) {
+        tasks = tasks.filter((t) => t.dispatchState === args.dispatchState);
+      }
       if (args.needsHuman === true) {
         tasks = tasks.filter(
           (t) => t.needsHuman && t.status !== "done" && t.status !== "cancelled",
         );
+      }
+      if (args.claimableOnly === true) {
+        tasks = tasks.filter(
+          (t) => t.status === "todo" && computeTaskDependencyState(t, byShortId).ready,
+        );
+      }
+      if (args.unassignedOnly === true) {
+        tasks = tasks.filter((t) => isTaskUnassigned(t));
       }
       if (typeof args.assignee === "string" && args.assignee.trim()) {
         const ref = args.assignee.trim();
@@ -778,6 +1037,11 @@ export class McpTaskServer {
         `- **ID**: \`${t.id}\``,
         `- **Priority**: ${t.priority}`,
         `- **Assignee**: ${assigneeName ?? "unassigned"}${assignerName ? ` (assigned by ${assignerName})` : ""}${assigneeMember?.runtimeState && assigneeMember.runtimeState !== "idle" ? ` [${assigneeMember.runtimeState}]` : ""}${assigneeMember?.status === "muted" ? " [muted]" : ""}`,
+        ...(autoCollabEnabled || (t.dispatchState && t.dispatchState !== "none")
+          ? [
+              `- **Dispatch / Claim State**: ${t.dispatchState}${t.queueReason ? ` (reason: ${t.queueReason})` : ""}${t.dispatchMessageSeq ? ` · dispatch msg #${t.dispatchMessageSeq}` : ""}${t.claimedAt ? ` · claimed at ${t.claimedAt}` : ""}`,
+            ]
+          : []),
         `- **Created by**: ${creatorName} at ${t.createdAt} (last updated by ${resolveActorDisplay(t.updatedBy, room)})`,
       ];
       if (depState.hasDeps) {
@@ -835,7 +1099,7 @@ export class McpTaskServer {
           : callerMember
             ? formatMemberLabel(callerMember)
             : "agent";
-      const { board, task } = await this.#store.createTask(scopeId, {
+      const created = await this.#store.createTask(scopeId, {
         title: args.title,
         status: args.status,
         priority: args.priority,
@@ -848,18 +1112,278 @@ export class McpTaskServer {
         detail: args.detail,
         artifacts: args.artifacts,
         sourceMessageSeq: args.sourceMessageSeq,
+        dispatchMessage: args.dispatchMessage,
       });
+      let board = created.board;
+      let task = created.task;
+      let dispatchResult = null;
+      const dispatchMode =
+        args.dispatch === "auto" || args.dispatch === "queue" || args.dispatch === "now"
+          ? args.dispatch
+          : "none";
+      const idleCandidates = listIdleCandidates(room, resolvedMember?.memberId ?? null);
+
+      if (autoCollabEnabled && dispatchMode !== "none" && this.#dispatcher) {
+        dispatchResult = await this.#dispatcher.dispatchTask({
+          scopeId,
+          taskSelector: task.id,
+          mode: dispatchMode,
+          message: args.dispatchMessage,
+          actor,
+          allowLeaderFallback: false,
+        });
+        board = dispatchResult.board;
+        task = dispatchResult.task;
+      } else if (autoCollabEnabled && dispatchMode === "queue" && task.status === "todo") {
+        const queued = await this.#store.updateTask(scopeId, task.id, {
+          dispatchState: "queued",
+          queueReason:
+            resolvedMember?.runtimeState === "running"
+              ? "member_busy"
+              : resolvedMember?.runtimeState === "waiting"
+                ? "member_waiting"
+                : "manual_queue",
+          actor,
+        });
+        board = queued.board;
+        task = queued.task;
+        dispatchResult = {
+          action: "queued",
+          sent: false,
+          queued: true,
+          queueReason: task.queueReason,
+          targetName: resolvedMember?.displayName ?? null,
+        };
+      }
 
       const hints = [];
-      if (resolvedMember?.status === "muted") {
-        hints.push(`Note: ${resolvedMember.displayName} is currently muted and will not auto-wake on mention.`);
-      } else if (resolvedMember?.runtimeState === "running" || resolvedMember?.runtimeState === "waiting") {
-        hints.push(`Note: ${resolvedMember.displayName} is currently ${resolvedMember.runtimeState}; avoid unnecessary @mentions while busy.`);
+      if (!autoCollabEnabled && dispatchMode !== "none") {
+        hints.push(
+          "Note: Auto-dispatch collaboration mode is currently off (manual collaboration mode), so the task was created on the board without auto-queueing or auto-dispatching.",
+        );
+      } else if (dispatchResult?.action === "dispatched") {
+        hints.push(
+          `Dispatched immediately to ${dispatchResult.targetName ?? "group"} (msg #${dispatchResult.seq ?? "?"}).`,
+        );
+      } else if (dispatchResult?.action === "queued") {
+        hints.push(
+          `Queued on board for ${dispatchResult.targetName ?? "assignee"} (reason: ${dispatchResult.queueReason ?? "manual_queue"}); will auto-dispatch once idle & prerequisites are ready.`,
+        );
+      } else if (resolvedMember?.status === "muted") {
+        hints.push(
+          `Note: ${resolvedMember.displayName} is currently muted and will not auto-wake on mention.`,
+        );
+      } else if (
+        autoCollabEnabled &&
+        (resolvedMember?.runtimeState === "running" || resolvedMember?.runtimeState === "waiting")
+      ) {
+        hints.push(
+          `Note: ${resolvedMember.displayName} is currently ${resolvedMember.runtimeState} and cannot claim immediately. The task is parked on the board; call group_task_dispatch(task: "#${task.shortId}", mode: "queue") to auto-dispatch once idle.`,
+        );
       }
-      const line = `Created task #${task.shortId} [${task.status}]${task.priority === "high" ? " [HIGH]" : ""} "${task.title}"${task.assignee ? ` -> ${task.assignee}` : ""} (board v${board.boardVersion}).`;
+      if (
+        autoCollabEnabled &&
+        (resolvedMember?.runtimeState === "running" ||
+          resolvedMember?.runtimeState === "waiting" ||
+          dispatchResult?.action === "queued") &&
+        idleCandidates.length > 0
+      ) {
+        hints.push(
+          `Currently idle teammates available if reassigning: ${idleCandidates.map((m) => m.displayName).join(", ")}.`,
+        );
+      }
+
+      const line = `Created task #${task.shortId} [${task.status}]${task.priority === "high" ? " [HIGH]" : ""}${task.dispatchState === "queued" ? " [queued]" : ""} "${task.title}"${task.assignee ? ` -> ${task.assignee}` : ""} (board v${board.boardVersion}).`;
       return {
         text: hints.length > 0 ? `${line}\n${hints.join("\n")}` : line,
-        structured: { scopeId, boardVersion: board.boardVersion, task },
+        structured: {
+          scopeId,
+          autoCollabEnabled,
+          boardVersion: board.boardVersion,
+          task,
+          dispatch: dispatchResult
+            ? {
+                action: dispatchResult.action,
+                sent: dispatchResult.sent,
+                queued: dispatchResult.queued,
+                queueReason: dispatchResult.queueReason ?? null,
+                seq: dispatchResult.seq ?? null,
+                targetName: dispatchResult.targetName ?? null,
+              }
+            : null,
+          idleCandidates,
+        },
+      };
+    }
+
+    if (name === "group_task_claim") {
+      if (!autoCollabEnabled) {
+        throw new Error(
+          "Auto-dispatch collaboration mode is currently off (manual collaboration mode). Enable the Auto-Dispatch Collaboration toggle on the Group Task Board before calling group_task_claim.",
+        );
+      }
+      const claimerRef =
+        typeof args.actor === "string" && stripLeadingAt(args.actor)
+          ? args.actor
+          : callerMember
+            ? callerMember.memberId
+            : typeof args.you === "string" && stripLeadingAt(args.you)
+              ? args.you
+              : "";
+      const claimerMember =
+        callerMember ?? (room && claimerRef ? resolveMemberRef(room, claimerRef) : null);
+      const claimerName = claimerMember
+        ? formatMemberLabel(claimerMember)
+        : stripLeadingAt(claimerRef);
+      const result = await this.#store.claimTask(scopeId, {
+        selector: args.task,
+        claimerName,
+        claimerMemberId: claimerMember?.memberId ?? null,
+        claimerMember,
+        room,
+        allowUnassigned: args.allowUnassigned === true,
+        force: args.force === true,
+        progressNote: args.progressNote,
+      });
+
+      if (!result.claimed || !result.task) {
+        const waitingInfo =
+          Array.isArray(result.waitingDepsTasks) && result.waitingDepsTasks.length > 0
+            ? ` Pending tasks still waiting on prerequisites: ${result.waitingDepsTasks.map((t) => `#${t.shortId} "${t.title}"`).join(", ")}.`
+            : "";
+        const poolInfo =
+          (result.unassignedReadyCount ?? 0) > 0
+            ? ` There are ${result.unassignedReadyCount} unassigned ready pool task(s); pass allowUnassigned: true to claim one.`
+            : "";
+        return {
+          text: `No ready tasks available to claim for ${claimerName || "caller"}.${waitingInfo}${poolInfo}`,
+          structured: {
+            scopeId,
+            boardVersion: result.board.boardVersion,
+            claimed: false,
+            task: null,
+            waitingDepsTasks: result.waitingDepsTasks ?? [],
+            unassignedReadyCount: result.unassignedReadyCount ?? 0,
+          },
+        };
+      }
+
+      if (this.#dispatcher) {
+        void this.#dispatcher.syncWatcher().catch(() => undefined);
+      }
+      const t = result.task;
+      let sourceMessage = null;
+      if (room && t.sourceMessageSeq) {
+        const read = await readGroupMessages(this.#hostDataDir, room.roomId, {
+          seqs: [t.sourceMessageSeq],
+          maxExcerptLength: 500,
+        });
+        sourceMessage = read.messages[0] ?? null;
+      }
+      const lines = [
+        result.alreadyClaimed
+          ? `Task #${t.shortId} "${t.title}" is already claimed by ${t.assignee} [in_progress] (board v${result.board.boardVersion}).`
+          : `Claimed task #${t.shortId} [in_progress]${t.priority === "high" ? " [HIGH]" : ""} "${t.title}" -> ${t.assignee} (board v${result.board.boardVersion}).`,
+      ];
+      if (t.progressNote) lines.push(`- **Note**: ${t.progressNote}`);
+      if (sourceMessage) {
+        lines.push(`- **Source msg #${sourceMessage.seq}** (${sourceMessage.senderName}): ${sourceMessage.excerpt}`);
+      }
+      if (t.artifacts.length > 0) {
+        lines.push(`- **Artifacts**: ${t.artifacts.map((a) => a.path).join(", ")}`);
+      }
+      if (t.detail) lines.push("", "#### Detail", t.detail);
+      if (Array.isArray(result.remainingAssignedReady) && result.remainingAssignedReady.length > 0) {
+        lines.push(
+          "",
+          `Remaining ready tasks assigned to ${t.assignee}: ${result.remainingAssignedReady.map((r) => `#${r.shortId} "${r.title}"`).join(", ")}.`,
+        );
+      }
+      return {
+        text: lines.join("\n"),
+        structured: {
+          scopeId,
+          boardVersion: result.board.boardVersion,
+          claimed: true,
+          alreadyClaimed: result.alreadyClaimed,
+          task: t,
+          sourceMessage,
+          remainingAssignedReady: result.remainingAssignedReady ?? [],
+        },
+      };
+    }
+
+    if (name === "group_task_dispatch") {
+      if (!autoCollabEnabled) {
+        throw new Error(
+          "Auto-dispatch collaboration mode is currently off (manual collaboration mode). Enable the Auto-Dispatch Collaboration toggle on the Group Task Board before calling group_task_dispatch.",
+        );
+      }
+      if (!this.#dispatcher) {
+        throw new Error("Task dispatcher is unavailable in this server configuration.");
+      }
+      const actor =
+        typeof args.actor === "string" && stripLeadingAt(args.actor)
+          ? resolveActorDisplay(args.actor, room)
+          : callerMember
+            ? formatMemberLabel(callerMember)
+            : "agent";
+      const mode =
+        args.mode === "queue" || args.mode === "now" || args.mode === "cancel" ? args.mode : "auto";
+      const res = await this.#dispatcher.dispatchTask({
+        scopeId,
+        taskSelector: args.task,
+        assignee: args.assignee,
+        mode,
+        message: args.message,
+        actor,
+        allowLeaderFallback: mode === "now",
+      });
+      const lines = [];
+      if (res.action === "cancelled") {
+        lines.push(
+          `Removed task #${res.task.shortId} "${res.task.title}" from the dispatch queue (board v${res.board.boardVersion}).`,
+        );
+      } else if (res.action === "dispatched") {
+        lines.push(
+          `Dispatched task #${res.task.shortId} "${res.task.title}" to ${res.targetName ?? "group"} (msg #${res.seq ?? "?"}, board v${res.board.boardVersion}).`,
+        );
+        if (res.targetBusy) {
+          lines.push(`Warning: ${res.targetName} is currently ${res.targetRuntimeState}; they may not claim until idle.`);
+        }
+        if (res.targetMuted) {
+          lines.push(`Note: ${res.targetName} is muted and will not auto-wake.`);
+        }
+      } else {
+        lines.push(
+          `Queued task #${res.task.shortId} "${res.task.title}" on the board for ${res.targetName ?? "unassigned"} (reason: ${res.queueReason}, board v${res.board.boardVersion}).`,
+        );
+        if (res.autoDispatchEnabled) {
+          lines.push("Auto-dispatch is active: the board will automatically @mention them once they become idle and prerequisites are ready.");
+        }
+        if (res.idleCandidates.length > 0) {
+          lines.push(
+            `Currently idle teammates available if reassigning: ${res.idleCandidates.map((m) => m.displayName).join(", ")}.`,
+          );
+        }
+      }
+      return {
+        text: lines.join("\n"),
+        structured: {
+          scopeId,
+          boardVersion: res.board.boardVersion,
+          action: res.action,
+          sent: res.sent,
+          queued: res.queued,
+          queueReason: res.queueReason,
+          seq: res.seq,
+          targetName: res.targetName,
+          targetMemberId: res.targetMemberId,
+          targetBusy: res.targetBusy,
+          targetMuted: res.targetMuted,
+          task: res.task,
+          idleCandidates: res.idleCandidates,
+        },
       };
     }
 
@@ -889,16 +1413,65 @@ export class McpTaskServer {
         patch,
       );
 
+      if (autoCollabEnabled && changed && this.#dispatcher) {
+        void this.#dispatcher.syncWatcher().catch(() => undefined);
+        if (newlyUnblocked.some((u) => u.dispatchState === "queued")) {
+          void this.#dispatcher.sweepOnce().catch(() => undefined);
+        }
+      }
+
       const notes = [];
       if (newlyUnblocked.length > 0) {
         const unlockedStr = newlyUnblocked
           .map((u) => {
-            const { name } = resolveTaskAssigneeDisplay(u, room);
-            return `#${u.shortId} "${u.title}"${name ? ` (${name})` : ""}`;
+            const { name, member } = resolveTaskAssigneeDisplay(u, room);
+            const stateHint =
+              member?.runtimeState === "running"
+                ? ", working"
+                : member?.runtimeState === "waiting"
+                  ? ", waiting"
+                  : autoCollabEnabled && u.dispatchState === "queued"
+                    ? ", auto-dispatch queued"
+                    : "";
+            return `#${u.shortId} "${u.title}"${name ? ` (${name}${stateHint})` : ""}`;
           })
           .join(", ");
         notes.push(`Newly unblocked downstream tasks ready to start: ${unlockedStr}.`);
       }
+
+      let nextClaimableForActor = [];
+      let unassignedReady = [];
+      if (autoCollabEnabled && changed && (task.status === "done" || task.status === "cancelled")) {
+        const actorMember =
+          callerMember ??
+          (room && task.assigneeMemberId
+            ? room.members.find((m) => m.memberId === task.assigneeMemberId && m.status !== "removed") ?? null
+            : room && patch.actor
+              ? resolveMemberRef(room, patch.actor)
+              : null);
+        if (actorMember) {
+          const nextQueue = findClaimableTasksForMember(board.tasks, actorMember, room);
+          nextClaimableForActor = nextQueue.assignedReady;
+          unassignedReady = nextQueue.unassignedReady;
+          if (nextClaimableForActor.length > 0) {
+            const listStr = nextClaimableForActor
+              .slice(0, 5)
+              .map(
+                (t) =>
+                  `#${t.shortId}${t.priority === "high" ? " [HIGH]" : ""}${t.dispatchState === "queued" ? " [queued]" : ""} "${t.title}"`,
+              )
+              .join(", ");
+            notes.push(
+              `Next ready task(s) assigned to ${actorMember.displayName} waiting on the board: ${listStr}. Call group_task_claim to pick up the next one!`,
+            );
+          } else if (unassignedReady.length > 0) {
+            notes.push(
+              `No more assigned tasks for ${actorMember.displayName}; ${unassignedReady.length} unassigned pool task(s) are ready on the board.`,
+            );
+          }
+        }
+      }
+
       if (changed && room && (task.status === "done" || task.status === "blocked")) {
         const leader = getRoomLeader(room);
         if (leader && (!callerMember || callerMember.memberId !== leader.memberId)) {
@@ -921,12 +1494,17 @@ export class McpTaskServer {
           changed,
           task,
           newlyUnblocked,
+          nextClaimableForActor,
+          unassignedReadyCount: unassignedReady.length,
         },
       };
     }
 
     if (name === "group_task_delete") {
       const { board, deleted } = await this.#store.deleteTask(scopeId, args.task);
+      if (this.#dispatcher) {
+        void this.#dispatcher.syncWatcher().catch(() => undefined);
+      }
       return {
         text: `Deleted task #${deleted.shortId} "${deleted.title}" (board v${board.boardVersion}).`,
         structured: { scopeId, boardVersion: board.boardVersion, deleted },
@@ -976,22 +1554,29 @@ export class McpTaskServer {
           const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.has(requested)
             ? requested
             : "2025-03-26";
+          const autoCollabEnabled = Boolean(this.#isAutoCollabEnabled());
+          const instructions = autoCollabEnabled
+            ? "Shared Task Board MCP for CodexHost Multi-Harness Group Chats (Auto-Dispatch Collaboration Mode: ON). " +
+              "Identify your room via roomId, roomTitle (from <codexhost_group room='...'>), threadId, or cwd. " +
+              "Call group_room_context before acting to see Leader Mode rules, live working/waiting/idle teammates, and your ready/queued tasks. " +
+              "When assigning work to a teammate who is currently working/waiting and cannot claim right away, create with dispatch='queue' or call group_task_dispatch(mode='auto') to hold it in the board queue for automatic @dispatch once they become idle. " +
+              "Members should call group_task_claim to atomically claim ready work and check nextClaimableForActor returned by group_task_update(status='done'). " +
+              "Never add '@' before teammate names in status summaries or board quotes (only write '@Name' when actively handing off the next step); in Leader Mode, non-leader members only @mention the leader; output [[NO_REPLY]] when a board update needs no group chat message."
+            : "Shared Task Board MCP for CodexHost Multi-Harness Group Chats (Manual Collaboration Mode). " +
+              "Identify your room via roomId, roomTitle (from <codexhost_group room='...'>), threadId, or cwd. " +
+              "Call group_room_context before acting to check Leader Mode rules, live teammate states, and current tasks; keep ownership, priority, blockedBy dependencies, blockers, and deliverable paths (addArtifacts) on the board instead of posting long logs in chat. " +
+              "Never add '@' before teammate names in status summaries or board quotes (only write '@Name' when actively handing off the next step); in Leader Mode, non-leader members only @mention the leader; output [[NO_REPLY]] when a board update needs no group chat message.";
           return {
             jsonrpc: "2.0",
             id,
             result: {
               protocolVersion,
               capabilities: {
-                tools: { listChanged: false },
+                tools: { listChanged: true },
                 resources: { subscribe: false, listChanged: false },
               },
               serverInfo: SERVER_INFO,
-              instructions:
-                "Shared Task Board MCP for CodexHost Multi-Harness Group Chats. " +
-                "Identify your room via roomId, roomTitle (from <codexhost_group room='...'>), threadId, or cwd. " +
-                "Call group_room_context or group_task_list before claiming work to see Leader Mode rules, live busy/waiting teammates, and open tasks. " +
-                "Record ownership, priority, blockedBy ordered dependencies, needsHuman blockers, and deliverable paths via group_task_create / group_task_update instead of posting long logs in chat. " +
-                "Never add '@' before teammate names in status summaries or board quotes (only write '@Name' when actively handing off the next step); in Leader Mode, non-leader members only @mention the leader; output [[NO_REPLY]] when a board update needs no group chat message.",
+              instructions,
             },
           };
         }
@@ -1001,7 +1586,7 @@ export class McpTaskServer {
           return {
             jsonrpc: "2.0",
             id,
-            result: { tools: MCP_TOOL_DEFINITIONS },
+            result: { tools: getMcpToolDefinitions(Boolean(this.#isAutoCollabEnabled())) },
           };
         case "tools/call": {
           const toolName = typeof msg.params?.name === "string" ? msg.params.name : "";

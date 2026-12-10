@@ -98,13 +98,25 @@ export function activate(api) {
         host.className = "gtb-rightbar-root";
         container.replaceChildren(host);
 
+        const resolveSessionRef = (sessionObj) => {
+          if (!sessionObj) return null;
+          if (typeof sessionObj === "string") return sessionObj.trim() || null;
+          const candidate =
+            sessionObj.roomId ||
+            sessionObj.groupId ||
+            sessionObj.threadId ||
+            sessionObj.id ||
+            "";
+          return typeof candidate === "string" && candidate.trim() ? candidate.trim() : null;
+        };
+
         const view = mountTaskBoardView({
           root: host,
           invoke,
           getLocale: () => detectContainerLocale(container),
           signal: context.signal,
           compact: true,
-          initialSessionId: context.sessionId,
+          initialSessionId: resolveSessionRef(context.roomId || context.groupId || context.sessionId),
           allowScopeSwitch: true,
           onNavigateThread: openThread,
           onTitleChange: ({ counts, locale }) => {
@@ -121,8 +133,9 @@ export function activate(api) {
         });
 
         const stopSession = context.onSessionChange((nextSession) => {
-          if (nextSession?.id) {
-            void view.setSession(nextSession.id);
+          const ref = resolveSessionRef(nextSession);
+          if (ref) {
+            void view.setSession(ref);
           }
         });
 

@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { mergeProtocolIntoMemory } from "../backend/host-bridge.mjs";
 import {
+  findGroupRoomBySessionRef,
   findGroupRoomByThreadId,
   formatMemberLabel,
   formatMemberMentionLink,
@@ -18,6 +19,7 @@ import {
 } from "../backend/rooms.mjs";
 import {
   computeTaskDependencyState,
+  findClaimableTasksForMember,
   formatBoardMarkdownBrief,
   inferArtifactKind,
   summarizeBoardCounts,
@@ -154,11 +156,49 @@ test("rooms.mjs parses v0.37+ Group Chat metadata, Leader Mode, messages JSONL, 
     assert.equal(core.members[0].isLeader, true);
     assert.equal(core.members[0].unreadCount, 2);
 
-    // Thread lookup with codex://threads/ prefix
+    // Thread lookup with codex://threads/ prefix & direct room/group session refs
     const match = await findGroupRoomByThreadId(hostDataDir, "codex://threads/thread-bob-1");
     assert.ok(match);
     assert.equal(match.room.roomId, ROOM_ID);
     assert.equal(match.member.displayName, "Bob Reviewer");
+
+    const byDirectRoom = await findGroupRoomBySessionRef(hostDataDir, ROOM_ID);
+    assert.equal(byDirectRoom?.room.roomId, ROOM_ID);
+    assert.equal(byDirectRoom?.matchedBy, "roomId");
+    const byPrefixedGroup = await findGroupRoomBySessionRef(hostDataDir, `group:${ROOM_ID}`);
+    assert.equal(byPrefixedGroup?.room.roomId, ROOM_ID);
+    const byGroupUri = await findGroupRoomBySessionRef(hostDataDir, `codex://groups/${ROOM_ID}`);
+    assert.equal(byGroupUri?.room.roomId, ROOM_ID);
+    const bySessionThread = await findGroupRoomBySessionRef(hostDataDir, "thread-alice-1");
+    assert.equal(bySessionThread?.room.roomId, ROOM_ID);
+    assert.equal(bySessionThread?.member?.memberId, ALICE_ID);
+
+    // Regression: relayHopLimit=0 falls back to positive maxAgentHops
+    await writeFile(
+      path.join(groupsDir, `${ROOM_ID_2}.json`),
+      JSON.stringify({
+        roomId: ROOM_ID_2,
+        title: "Docs Squad",
+        defaultCwd: "/repo/docs",
+        maxAgentHops: 20,
+        relayHopLimit: 0,
+        updatedAt: "2026-12-06T01:00:00.000Z",
+        members: [
+          {
+            memberId: CAROL_ID,
+            handle: "",
+            displayName: "Carol Writer",
+            threadId: "thread-carol-1",
+            harnessId: "codex",
+            status: "active",
+          },
+        ],
+      }),
+    );
+    const reloadedRooms = await listGroupRooms(hostDataDir);
+    const docsRoom = reloadedRooms.find((r) => r.roomId === ROOM_ID_2);
+    assert.equal(docsRoom?.maxAgentHops, 20);
+    assert.equal(docsRoom?.members[0]?.displayName, "Carol Writer");
 
     // Smart room resolution via slim <codexhost_group room="..." you="...">
     const byTitle = await resolveGroupRoomRef(hostDataDir, {
@@ -192,10 +232,11 @@ test("rooms.mjs parses v0.37+ Group Chat metadata, Leader Mode, messages JSONL, 
       "Hello @Alice Lead!",
     );
 
-    // Messages JSONL read (tolerates corrupt line & strips internal links)
+    // Messages JSONL read (tolerates corrupt line, strips internal links, preserves mentionedMemberIds)
     const msgRes = await readGroupMessages(hostDataDir, ROOM_ID, { seqs: [12] });
     assert.equal(msgRes.messages.length, 1);
     assert.equal(msgRes.messages[0].excerpt, "@Alice Lead please verify rollback script");
+    assert.deepEqual(msgRes.messages[0].mentionedMemberIds, [ALICE_ID]);
     assert.equal(msgRes.messages[0].attachments[0].path, "sql/002.sql");
 
     // Memory read & idempotent protocol merge
@@ -410,6 +451,84 @@ test("TaskBoardStore handles priority, blockedBy dependencies, unblocking, clear
     });
     assert.match(filteredBrief, new RegExp(`\\[waits #${upstream.task.shortId}\\]`));
     assert.doesNotMatch(filteredBrief, /\[deps ready\]/);
+
+    // Atomic claimTask + queue state transitions & race protection
+    const qTask = await store.createTask(ROOM_ID, {
+      title: "Queued high-priority audit",
+      status: "todo",
+      priority: "high",
+      assignee: "Bob Reviewer",
+      assigneeMemberId: BOB_ID,
+      dispatchState: "queued",
+      queueReason: "member_busy",
+      actor: "Alice Lead",
+    });
+    const poolTask = await store.createTask(ROOM_ID, {
+      title: "Unassigned shared pool task",
+      status: "todo",
+      actor: "Alice Lead",
+    });
+    const depBlockedForBob = await store.createTask(ROOM_ID, {
+      title: "Blocked task for Bob",
+      status: "todo",
+      assignee: "Bob Reviewer",
+      assigneeMemberId: BOB_ID,
+      blockedBy: [`#${qTask.task.shortId}`],
+      actor: "Alice Lead",
+    });
+
+    const claimables = findClaimableTasksForMember(
+      (await store.getBoard(ROOM_ID)).tasks,
+      { memberId: BOB_ID, displayName: "Bob Reviewer", handle: "bob_rev" },
+      null,
+    );
+    assert.equal(claimables.assignedReady[0]?.id, qTask.task.id);
+    assert.equal(claimables.assignedWaitingDeps[0]?.id, depBlockedForBob.task.id);
+    assert.ok(claimables.unassignedReady.some((t) => t.id === poolTask.task.id));
+
+    // Reject claiming a dependency-blocked task without force
+    await assert.rejects(
+      () =>
+        store.claimTask(ROOM_ID, {
+          selector: depBlockedForBob.task.id,
+          claimerName: "Bob Reviewer",
+          claimerMemberId: BOB_ID,
+        }),
+      /waiting on prerequisites/,
+    );
+
+    // Reject claiming another member's task without force
+    await assert.rejects(
+      () =>
+        store.claimTask(ROOM_ID, {
+          selector: qTask.task.id,
+          claimerName: "Alice Lead",
+          claimerMemberId: ALICE_ID,
+        }),
+      /assigned to Bob Reviewer/,
+    );
+
+    // Auto-claim picks Bob's queued high-priority task and clears queue state
+    const autoClaimed = await store.claimTask(ROOM_ID, {
+      claimerName: "Bob Reviewer",
+      claimerMemberId: BOB_ID,
+    });
+    assert.equal(autoClaimed.claimed, true);
+    assert.equal(autoClaimed.task.id, qTask.task.id);
+    assert.equal(autoClaimed.task.status, "in_progress");
+    assert.equal(autoClaimed.task.dispatchState, "claimed");
+    assert.equal(autoClaimed.task.queueReason, null);
+    assert.ok(autoClaimed.task.claimedAt);
+
+    // Claim unassigned pool task when allowUnassigned=true
+    const claimedPool = await store.claimTask(ROOM_ID, {
+      claimerName: "Alice Lead",
+      claimerMemberId: ALICE_ID,
+      allowUnassigned: true,
+    });
+    assert.equal(claimedPool.claimed, true);
+    assert.equal(claimedPool.task.id, poolTask.task.id);
+    assert.equal(claimedPool.task.assigneeMemberId, ALICE_ID);
   } finally {
     await rm(extDataDir, { recursive: true, force: true });
   }
