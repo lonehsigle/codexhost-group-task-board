@@ -10,7 +10,14 @@
 | --- | --- | --- |
 | ![群聊右侧栏任务看板](assets/screenshot-sidebar.png) | ![任务详情与产物](assets/screenshot-detail.png) | ![跨群指挥台与 MCP 接入](assets/screenshot-page.png) |
 
-## 核心特性（v1.2.0 双协作模式：默认轻量人工协作 + 一键开启自动派发重度协作）
+## 核心特性（v1.3.0 已完成交付产物内联预览 + 右侧栏视觉精细化 + 双协作模式）
+
+- **已完成界面交付产物直达与内置只读预览器（v1.3.0 新增）**：
+  - **卡片直达交付入口**：已完成任务卡片取消整体灰暗淡化，改为绿色语义左边框；卡片内直接展示带类型图标的**产物芯片**（最多 3 个 + `+N 项`）与绿色主按钮 **「查看产物」/「查看产物 (N)」**，切换到「已完成」筛选时同步呈现已完成任务数与交付产物总数统计横幅。
+  - **内置安全只读预览器（`artifact.preview` RPC）**：支持按群聊 `defaultCwd` 自动解析相对路径（兼容 `~/` 与 `file://`），支持 **Markdown（渲染/源码一键切换）、代码/纯文本（256 KiB 截断提示）、图片（点击原图/适应缩放）、音频/视频播放、目录浏览（逐级下钻与返回上层）、外部 HTTP(S) 链接**，以及缺失/超大（> 8 MiB）/二进制文件友好提示；SVG 按纯文本安全展示避免脚本执行风险。
+  - **详情页产物置顶高亮**：已完成/已取消任务的详情页自动将交付产物卡片置顶高亮，支持多产物标签页与分页器连续浏览。
+- **右侧栏整体视觉优化与跨群总览页一致体验（v1.3.0 新增）**：
+  - 顶部工具栏减负：将「复制协作规则」「复制简报」收拢进右上角 **「更多工具」** 下拉菜单（附说明文案，兼容 Shadow DOM 点击外部关闭），刷新按钮图标化；筛选胶囊补齐「待办」与「已完成」实时计数徽章；全面微调卡片层次、圆角轻阴影及浅色/深色主题对比度。
 
 - **双协作模式一键热切换（默认人工协作，按需开启自动派发）**：
   - **默认人工协作模式（`autoDispatchOnIdle: false`）**：开箱保持传统轻量人工协作体验——后台自动派发器关闭、界面不展示多余的排队/自动派发控件、群共享记忆规范简洁轻量、MCP 仅暴露 **8 个核心工具**（`group_task_claim` 与 `group_task_dispatch` 默认隐藏并拒绝调用），完全不打扰日常人工编排节奏。
@@ -38,7 +45,7 @@
 ## 安装方式
 
 1. **从插件市场安装**：在 CodexHost Web「插件」中心或 Desktop「设置 → 插件」搜索 **群聊任务协同看板 (MCP)** 一键安装。
-2. **手动导入 Release 包**：从 [Releases](https://github.com/lonehsigle/codexhost-group-task-board/releases/latest) 下载 `group-task-board-v1.2.0.zip`，在插件中心点击「导入插件」上传即可自动启用。
+2. **手动导入 Release 包**：从 [Releases](https://github.com/lonehsigle/codexhost-group-task-board/releases/latest) 下载 `group-task-board-v1.3.0.zip`，在插件中心点击「导入插件」上传即可自动启用。
 
 ## MCP 接入方式
 
@@ -74,6 +81,6 @@
 ## 本地开发与验证
 
 ```bash
-npm test      # 运行存储、群聊解析、官方桥接、双模式开关、空闲自动派发、MCP 工具与后端 RPC 全套单测
-npm run pack  # 打包 dist/package/ 与 dist/group-task-board-v1.2.0.zip
+npm test      # 运行存储、群聊解析、产物预览、官方桥接、双模式开关、空闲自动派发、MCP 工具与后端 RPC 全套单测
+npm run pack  # 打包 dist/package/ 与 dist/group-task-board-v1.3.0.zip
 ```

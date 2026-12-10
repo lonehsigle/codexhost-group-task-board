@@ -910,7 +910,7 @@ test("backend activate(ctx) integrates Host bridge (follow-up, system notice, sh
     // Manifest sanity check (autoDispatchOnIdle defaults to false)
     const manifest = JSON.parse(await readFile(path.resolve("manifest.json"), "utf8"));
     assert.equal(manifest.manifestVersion, 2);
-    assert.equal(manifest.version, "1.2.0");
+    assert.equal(manifest.version, "1.3.0");
     const autoDispatchSchema = manifest.settingsSchema.find((s) => s.key === "autoDispatchOnIdle");
     assert.equal(autoDispatchSchema?.default, false);
   } finally {

@@ -1,5 +1,6 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { previewArtifact } from "./artifacts.mjs";
 import {
   buildDispatchChatMessage,
   GroupTaskDispatcher,
@@ -941,6 +942,26 @@ export async function activate(ctx) {
       brief: formatBoardMarkdownBrief(updatedBoard, room),
       idleCandidates: listIdleCandidates(room, targetMember?.memberId ?? null),
     });
+  });
+
+  /** Read-only artifact preview RPC (supports http(s) URLs, images, audio/video, Markdown, text/code, and directories). */
+  ctx.handle("artifact.preview", async (rawParams) => {
+    const params = rawParams && typeof rawParams === "object" ? rawParams : {};
+    const rawPath = typeof params.path === "string" ? params.path.trim() : "";
+    if (!rawPath) throw new Error("path is required");
+    const scopeId = typeof params.scopeId === "string" ? params.scopeId.trim() : "";
+    let defaultCwd = null;
+    if (scopeId) {
+      const room = await getGroupRoom(hostDataDir, scopeId).catch(() => null);
+      if (room?.defaultCwd) defaultCwd = room.defaultCwd;
+    }
+    const preview = await previewArtifact({
+      rawPath,
+      kind: typeof params.kind === "string" ? params.kind.trim() : null,
+      label: typeof params.label === "string" ? params.label.trim() : null,
+      defaultCwd,
+    });
+    return toJsonSafe(preview);
   });
 
   /** Post a 0-token non-waking system notice (`notice: true`) with the compact @-free task brief. */

@@ -1,6 +1,6 @@
 {
   "name": "codexhost-group-task-board",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "private": true,
   "type": "module",
   "description": "Multi-Harness Group Chat shared task board extension with local MCP server for CodexHost.",
