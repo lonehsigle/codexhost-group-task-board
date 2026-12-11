@@ -31,7 +31,7 @@ import {
 
 const SERVER_INFO = {
   name: "codexhost-group-task-board",
-  version: "1.3.0",
+  version: "1.3.1",
 };
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-03-26", "2024-11-05", "2025-06-18"]);
 const MAX_BODY_BYTES = 1024 * 1024;

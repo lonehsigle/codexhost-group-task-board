@@ -38,23 +38,87 @@ export async function mount(root, api) {
 
   let boardController = null;
   let toastTimer = null;
+  let lastRenderedNav = null;
   let disposed = false;
 
   const t = (key, vars) => createTranslator(state.locale)(key, vars);
 
-  function showToast(message) {
-    state.toast = message;
-    const el = root.querySelector("[data-gtbp-toast]");
-    if (el) {
-      el.textContent = message;
-      el.hidden = false;
+  function renderToastContent(toast) {
+    if (!toast) return "";
+    const msg = typeof toast === "string" ? toast : toast.message;
+    const actionLabel = typeof toast === "object" && toast.actionLabel ? toast.actionLabel : null;
+    return `<span class="gtb-toast-msg">${escapeHtml(msg ?? "")}</span>${
+      actionLabel
+        ? `<button type="button" class="gtb-toast-action" data-gtbp-toast-action>${escapeHtml(actionLabel)}</button>`
+        : ""
+    }`;
+  }
+
+  function bindToastAction() {
+    const actionBtn = root.querySelector("[data-gtbp-toast-action]");
+    if (!actionBtn || !state.toast || typeof state.toast !== "object" || typeof state.toast.onAction !== "function") {
+      return;
     }
+    const handler = state.toast.onAction;
+    actionBtn.addEventListener("click", () => {
+      state.toast = null;
+      if (toastTimer) {
+        clearTimeout(toastTimer);
+        toastTimer = null;
+      }
+      renderToastOnly();
+      void handler();
+    });
+  }
+
+  function renderToastOnly() {
+    const el = root.querySelector("[data-gtbp-toast]");
+    if (!el) return;
+    if (state.toast) {
+      const hasAction = typeof state.toast === "object" && Boolean(state.toast.actionLabel);
+      el.classList.toggle("has-action", hasAction);
+      el.innerHTML = renderToastContent(state.toast);
+      el.hidden = false;
+      bindToastAction();
+    } else {
+      el.classList.remove("has-action");
+      el.innerHTML = "";
+      el.hidden = true;
+    }
+  }
+
+  function showToast(message, options = null) {
+    const hasAction = Boolean(options && options.actionLabel && typeof options.onAction === "function");
+    state.toast = hasAction
+      ? {
+          message,
+          actionLabel: options.actionLabel,
+          onAction: options.onAction,
+        }
+      : { message, actionLabel: null, onAction: null };
+    renderToastOnly();
     if (toastTimer) clearTimeout(toastTimer);
+    const duration = typeof options?.durationMs === "number" ? options.durationMs : hasAction ? 4600 : 2400;
     toastTimer = setTimeout(() => {
       state.toast = null;
-      const cur = root.querySelector("[data-gtbp-toast]");
-      if (cur) cur.hidden = true;
-    }, 2400);
+      renderToastOnly();
+    }, duration);
+  }
+
+  function findOverviewTask(scopeId, taskId) {
+    const lists = [
+      state.overview?.needsHumanTasks,
+      state.overview?.queuedTasks,
+      state.overview?.activeTasks,
+    ];
+    for (const list of lists) {
+      if (!Array.isArray(list)) continue;
+      const found = list.find(
+        (item) => item && item.scopeId === scopeId && (item.id === taskId || item.task?.id === taskId),
+      );
+      if (found) return found.task ?? found;
+    }
+    return null;
   }
 
   function isAutoCollabEnabled(overview = state.overview) {
@@ -68,19 +132,19 @@ export async function mount(root, api) {
     const totalQueued = overview?.queuedTasks?.length ?? 0;
     const totalActive = overview?.activeTasks?.length ?? 0;
     return `
-      <button type="button" class="gtbp-nav-item${state.selectedNav === "needsHuman" ? " is-active" : ""}" data-gtbp-nav="needsHuman">
+      <button type="button" class="gtbp-nav-item${state.selectedNav === "needsHuman" ? " is-active" : ""}" data-gtbp-nav="needsHuman"${state.selectedNav === "needsHuman" ? ' aria-current="page"' : ""}>
         <span>${escapeHtml(t("page.navNeedsHuman"))}</span>
         ${totalNeedsHuman > 0 ? `<span class="gtbp-badge-warn">${totalNeedsHuman}</span>` : ""}
       </button>
       ${
         autoCollab
-          ? `<button type="button" class="gtbp-nav-item${state.selectedNav === "queued" ? " is-active" : ""}" data-gtbp-nav="queued">
+          ? `<button type="button" class="gtbp-nav-item${state.selectedNav === "queued" ? " is-active" : ""}" data-gtbp-nav="queued"${state.selectedNav === "queued" ? ' aria-current="page"' : ""}>
               <span>${escapeHtml(t("page.navQueued"))}</span>
               ${totalQueued > 0 ? `<span class="gtbp-badge-queued">${totalQueued}</span>` : ""}
             </button>`
           : ""
       }
-      <button type="button" class="gtbp-nav-item${state.selectedNav === "active" ? " is-active" : ""}" data-gtbp-nav="active">
+      <button type="button" class="gtbp-nav-item${state.selectedNav === "active" ? " is-active" : ""}" data-gtbp-nav="active"${state.selectedNav === "active" ? ' aria-current="page"' : ""}>
         <span>${escapeHtml(t("page.navActive"))}</span>
         ${totalActive > 0 ? `<span class="gtbp-badge-open">${totalActive}</span>` : ""}
       </button>
@@ -93,7 +157,7 @@ export async function mount(root, api) {
                 const isRunning = (r.liveActivity?.runningCount ?? 0) > 0;
                 const isWaiting = (r.liveActivity?.waitingCount ?? 0) > 0;
                 return `
-                  <button type="button" class="gtbp-nav-item${state.selectedNav === r.roomId ? " is-active" : ""}" data-gtbp-nav="${escapeHtml(r.roomId)}">
+                  <button type="button" class="gtbp-nav-item${state.selectedNav === r.roomId ? " is-active" : ""}" data-gtbp-nav="${escapeHtml(r.roomId)}"${state.selectedNav === r.roomId ? ' aria-current="page"' : ""}>
                     <span class="gtbp-nav-title-wrap">
                       ${isWaiting ? '<span class="gtb-rt-dot is-waiting"></span>' : isRunning ? '<span class="gtb-rt-dot is-running"></span>' : ""}
                       ${r.leaderMemberId ? `<span class="gtb-leader-star" title="${escapeHtml(t("hud.leaderBadge"))}">★</span>` : ""}
@@ -102,7 +166,7 @@ export async function mount(root, api) {
                     </span>
                     <span class="gtbp-nav-badges">
                       ${r.counts.needsHuman > 0 ? `<span class="gtbp-badge-warn">${r.counts.needsHuman}</span>` : ""}
-                      ${autoCollab && (r.counts.queued ?? 0) > 0 ? `<span class="gtbp-badge-queued">⏳${r.counts.queued}</span>` : ""}
+                      ${autoCollab && (r.counts.queued ?? 0) > 0 ? `<span class="gtbp-badge-queued"><span class="gtb-status-dot is-queued"></span>${r.counts.queued}</span>` : ""}
                       ${r.counts.open > 0 ? `<span class="gtbp-badge-open">${r.counts.open}</span>` : ""}
                     </span>
                   </button>
@@ -442,7 +506,10 @@ export async function mount(root, api) {
     }
     return `
       <div class="gtbp-queue">
-        <h3 class="gtbp-queue-title">${escapeHtml(t(titleKey))} (${items.length})</h3>
+        <h3 class="gtbp-queue-title">
+          <span>${escapeHtml(t(titleKey))}</span>
+          <span class="gtbp-queue-count">${items.length}</span>
+        </h3>
         <div class="gtbp-queue-list">
           ${items
             .map(
@@ -451,8 +518,11 @@ export async function mount(root, api) {
                   <div class="gtb-card-top">
                     <span class="gtb-meta-chip">${task.roomMode === "leader" ? "★ " : ""}${escapeHtml(task.roomTitle)}</span>
                     <span class="gtb-short-id">#${task.shortId}</span>
-                    ${task.priority === "high" ? `<span class="gtb-prio-badge is-high">${escapeHtml(t("priority.high"))}</span>` : ""}
-                    <span class="gtb-meta-chip">${escapeHtml(t(`status.${task.status}`))}</span>
+                    <span class="gtb-status-inline is-static">
+                      <span class="gtb-status-dot is-${escapeHtml(task.status)}"></span>
+                      <span>${escapeHtml(t(`status.${task.status}`))}</span>
+                    </span>
+                    ${task.priority === "high" ? `<span class="gtb-prio-badge is-high"><span class="gtb-status-dot is-danger"></span>${escapeHtml(t("priority.high"))}</span>` : ""}
                     ${
                       task.assigneeDisplayName
                         ? `<span class="gtb-meta-chip">
@@ -462,15 +532,15 @@ export async function mount(root, api) {
                           </span>`
                         : ""
                     }
-                    ${task.roomRelayPaused ? `<span class="gtb-hud-pill is-danger">⏸ ${escapeHtml(t("hud.relayPaused"))}</span>` : ""}
+                    ${task.roomRelayPaused ? `<span class="gtb-hud-pill is-danger"><span class="gtb-status-dot is-danger"></span>${escapeHtml(t("hud.relayPaused"))}</span>` : ""}
                     <span class="gtb-meta-time">${escapeHtml(formatRelativeTime(task.updatedAt, t))}</span>
                   </div>
                   <div class="gtbp-queue-task-title">${escapeHtml(task.title)}</div>
                   ${
                     autoCollab && task.status === "todo" && task.dispatchState === "queued"
-                      ? `<div class="gtb-dispatch-banner is-queued"><span>⏳ ${escapeHtml(t("queue.badgeQueued", { reason: formatQueueReason(task.queueReason) }))}</span></div>`
+                      ? `<div class="gtb-dispatch-banner is-queued"><span class="gtb-status-dot is-queued"></span><span>${escapeHtml(t("queue.badgeQueued", { reason: formatQueueReason(task.queueReason) }))}</span></div>`
                       : autoCollab && task.status === "todo" && task.dispatchState === "dispatched"
-                        ? `<div class="gtb-dispatch-banner is-dispatched"><span>📨 ${escapeHtml(
+                        ? `<div class="gtb-dispatch-banner is-dispatched"><span class="gtb-status-dot is-accent"></span><span>${escapeHtml(
                             task.dispatchMessageSeq
                               ? t("queue.badgeDispatched", { seq: task.dispatchMessageSeq })
                               : t("queue.badgeDispatchedNoSeq"),
@@ -514,6 +584,8 @@ export async function mount(root, api) {
 
   function render() {
     if (disposed) return;
+    const prevContentScrollTop = root.querySelector("[data-gtbp-content]")?.scrollTop ?? 0;
+    const sameNav = lastRenderedNav === state.selectedNav;
     if (boardController) {
       boardController.dispose();
       boardController = null;
@@ -570,10 +642,11 @@ export async function mount(root, api) {
           </main>
         </div>
 
-        <div class="gtb-toast" data-gtbp-toast${state.toast ? "" : " hidden"}>${escapeHtml(state.toast ?? "")}</div>
+        <div class="gtb-toast${state.toast && typeof state.toast === "object" && state.toast.actionLabel ? " has-action" : ""}" data-gtbp-toast role="status" aria-live="polite"${state.toast ? "" : " hidden"}>${renderToastContent(state.toast)}</div>
       </div>
     `;
 
+    bindToastAction();
     bindTopCollabToggle();
 
     root.querySelector("[data-gtbp-refresh]")?.addEventListener("click", () => {
@@ -596,6 +669,7 @@ export async function mount(root, api) {
         const scopeId = btn.getAttribute("data-gtbp-cancel-queue");
         const taskId = btn.getAttribute("data-gtbp-task-id");
         if (!scopeId || !taskId) return;
+        btn.disabled = true;
         try {
           const res = await invoke("task.dispatch", {
             scopeId,
@@ -619,6 +693,7 @@ export async function mount(root, api) {
         const scopeId = btn.getAttribute("data-gtbp-send-followup");
         const taskId = btn.getAttribute("data-gtbp-task-id");
         if (!scopeId || !taskId) return;
+        btn.disabled = true;
         try {
           const res = await invoke("group.postFollowUp", { scopeId, taskId, locale: state.locale });
           if (res.targetName && res.targetMuted) {
@@ -643,8 +718,34 @@ export async function mount(root, api) {
         const scopeId = btn.getAttribute("data-gtbp-clear-needs");
         const taskId = btn.getAttribute("data-gtbp-task-id");
         if (!scopeId || !taskId) return;
-        await invoke("task.update", { scopeId, taskId, patch: { needsHuman: false, actor: "human" } });
-        await refreshOverview();
+        const task = findOverviewTask(scopeId, taskId);
+        btn.disabled = true;
+        try {
+          await invoke("task.update", { scopeId, taskId, patch: { needsHuman: false, actor: "human" } });
+          await refreshOverview();
+          showToast(
+            task ? `#${task.shortId} · ${t("card.clearNeedsHuman")}` : t("card.clearNeedsHuman"),
+            {
+              actionLabel: t("toast.undo"),
+              onAction: async () => {
+                try {
+                  await invoke("task.update", { scopeId, taskId, patch: { needsHuman: true, actor: "human" } });
+                  await refreshOverview();
+                } catch (err) {
+                  state.error = t("error.action", {
+                    message: err instanceof Error ? err.message : String(err),
+                  });
+                  render();
+                }
+              },
+            },
+          );
+        } catch (error) {
+          state.error = t("error.action", {
+            message: error instanceof Error ? error.message : String(error),
+          });
+          render();
+        }
       });
     }
 
@@ -653,10 +754,57 @@ export async function mount(root, api) {
         const scopeId = btn.getAttribute("data-gtbp-mark-done");
         const taskId = btn.getAttribute("data-gtbp-task-id");
         if (!scopeId || !taskId) return;
-        await invoke("task.update", { scopeId, taskId, patch: { status: "done", actor: "human" } });
-        await refreshOverview();
+        const task = findOverviewTask(scopeId, taskId);
+        const prevStatus = task?.status ?? null;
+        btn.disabled = true;
+        try {
+          await invoke("task.update", { scopeId, taskId, patch: { status: "done", actor: "human" } });
+          await refreshOverview();
+          if (task) {
+            showToast(
+              t("toast.statusChanged", { shortId: task.shortId, status: t("status.done") }),
+              prevStatus && prevStatus !== "done"
+                ? {
+                    actionLabel: t("toast.undo"),
+                    onAction: async () => {
+                      try {
+                        await invoke("task.update", {
+                          scopeId,
+                          taskId,
+                          patch: { status: prevStatus, actor: "human" },
+                        });
+                        await refreshOverview();
+                        showToast(
+                          t("toast.statusRestored", {
+                            shortId: task.shortId,
+                            status: t(`status.${prevStatus}`),
+                          }),
+                        );
+                      } catch (err) {
+                        state.error = t("error.action", {
+                          message: err instanceof Error ? err.message : String(err),
+                        });
+                        render();
+                      }
+                    },
+                  }
+                : null,
+            );
+          }
+        } catch (error) {
+          state.error = t("error.action", {
+            message: error instanceof Error ? error.message : String(error),
+          });
+          render();
+        }
       });
     }
+
+    if (sameNav && prevContentScrollTop > 0) {
+      const nextContent = root.querySelector("[data-gtbp-content]");
+      if (nextContent) nextContent.scrollTop = prevContentScrollTop;
+    }
+    lastRenderedNav = state.selectedNav;
 
     // Mount reusable board view for selected room
     if (

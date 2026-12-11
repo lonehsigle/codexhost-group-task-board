@@ -10,7 +10,12 @@
 | --- | --- | --- |
 | ![群聊右侧栏任务看板](assets/screenshot-sidebar.png) | ![任务详情与产物](assets/screenshot-detail.png) | ![跨群指挥台与 MCP 接入](assets/screenshot-page.png) |
 
-## 核心特性（v1.3.0 已完成交付产物内联预览 + 右侧栏视觉精细化 + 双协作模式）
+## 核心特性（v1.3.1 视觉精修与交互无障碍升级 + 已完成产物内联预览 + 双协作模式）
+
+- **视觉工艺重构、交互连续性与无障碍体验升级（v1.3.1 新增）**：
+  - **视觉秩序与排版精修**：全面贯彻留白优先分组、零卡片套娃、极细描边、同心紧凑圆角（8/6/4px 体系）、克制单一强调色、同色明暗阶与三层明暗对比；统一使用语义状态小圆点配中性文字、等宽数字（`tabular-nums`）、基线对齐与标题平衡断行（`text-wrap: balance`），让右侧栏与跨群总览页视觉更利落。
+  - **交互连续性与容错反馈**：重绘期间自动保持列表/详情/预览器/总览页滚动位置不跳动；状态变更、接单认领与跨群快速完成/解除卡点均提供可**撤销（Undo）轻提示**；筛选无匹配任务时提供「查看全部任务」一键救援；所有写操作增加防重复提交与错误横幅提示，并修复成员对象缺少 `handle` 时的空值边界异常。
+  - **键盘快捷键、容器自适应与无障碍**：支持分层 `Escape`（依次关闭更多菜单并归还焦点 → 产物预览器返回上级/退出 → 取消改派 → 详情返回列表）、预览器 `←`/`→` 切换多产物、`Cmd/Ctrl + Enter` 快捷提交；引入 `@container` 窄栏自适应、`overscroll-behavior: contain`、统一 `:focus-visible` 焦点环、`aria-pressed`/`aria-current` 状态标记及 `prefers-reduced-motion` 降级支持。
 
 - **已完成界面交付产物直达与内置只读预览器（v1.3.0 新增）**：
   - **卡片直达交付入口**：已完成任务卡片取消整体灰暗淡化，改为绿色语义左边框；卡片内直接展示带类型图标的**产物芯片**（最多 3 个 + `+N 项`）与绿色主按钮 **「查看产物」/「查看产物 (N)」**，切换到「已完成」筛选时同步呈现已完成任务数与交付产物总数统计横幅。
@@ -45,7 +50,7 @@
 ## 安装方式
 
 1. **从插件市场安装**：在 CodexHost Web「插件」中心或 Desktop「设置 → 插件」搜索 **群聊任务协同看板 (MCP)** 一键安装。
-2. **手动导入 Release 包**：从 [Releases](https://github.com/lonehsigle/codexhost-group-task-board/releases/latest) 下载 `group-task-board-v1.3.0.zip`，在插件中心点击「导入插件」上传即可自动启用。
+2. **手动导入 Release 包**：从 [Releases](https://github.com/lonehsigle/codexhost-group-task-board/releases/latest) 下载 `group-task-board-v1.3.1.zip`，在插件中心点击「导入插件」上传即可自动启用。
 
 ## MCP 接入方式
 
@@ -82,5 +87,5 @@
 
 ```bash
 npm test      # 运行存储、群聊解析、产物预览、官方桥接、双模式开关、空闲自动派发、MCP 工具与后端 RPC 全套单测
-npm run pack  # 打包 dist/package/ 与 dist/group-task-board-v1.3.0.zip
+npm run pack  # 打包 dist/package/ 与 dist/group-task-board-v1.3.1.zip
 ```
