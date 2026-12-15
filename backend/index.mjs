@@ -247,15 +247,14 @@ export async function activate(ctx) {
     const runtimeMap = await bridge.getThreadRuntimeMap();
     return Promise.all(
       rooms.map(async (rawRoom) => {
-        const [room, board, memoryInfo] = await Promise.all([
+        const [room, summary, memoryInfo] = await Promise.all([
           bridge.enrichRoom(rawRoom, runtimeMap),
-          store.getBoard(rawRoom.roomId),
+          store.getRoomSummary(rawRoom.roomId),
           readGroupMemoryInfo(hostDataDir, rawRoom.roomId, rawRoom),
         ]);
         return {
           ...room,
-          boardVersion: board.boardVersion,
-          counts: summarizeBoardCounts(board.tasks),
+          ...summary,
           memoryInfo: {
             exists: memoryInfo.exists,
             version: memoryInfo.version,
@@ -790,7 +789,7 @@ export async function activate(ctx) {
     const scopeId = typeof params.scopeId === "string" ? params.scopeId.trim() : "";
     if (!scopeId) throw new Error("scopeId is required");
     const room = await bridge.enrichRoom(await getGroupRoom(hostDataDir, scopeId));
-    const { board, deleted } = await store.deleteTask(scopeId, params.taskId ?? params.task);
+    const { board, deleted } = await store.deleteTask(scopeId, params.taskId ?? params.task, params.expectedRevision);
     void dispatcher.syncWatcher().catch(() => undefined);
     const sourceMessages = await loadSourceMessagesMap(room, board.tasks);
     return toJsonSafe({
@@ -808,7 +807,7 @@ export async function activate(ctx) {
     const scopeId = typeof params.scopeId === "string" ? params.scopeId.trim() : "";
     if (!scopeId) throw new Error("scopeId is required");
     const room = await bridge.enrichRoom(await getGroupRoom(hostDataDir, scopeId));
-    const { board, removedCount } = await store.clearCompleted(scopeId);
+    const { board, removedCount } = await store.clearCompleted(scopeId, params);
     const sourceMessages = await loadSourceMessagesMap(room, board.tasks);
     return toJsonSafe({
       scopeId,

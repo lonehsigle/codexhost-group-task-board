@@ -10,7 +10,20 @@
 | --- | --- | --- |
 | ![群聊右侧栏任务看板](assets/screenshot-sidebar.png) | ![任务详情与产物](assets/screenshot-detail.png) | ![跨群指挥台与 MCP 接入](assets/screenshot-page.png) |
 
-## 核心特性（v1.3.1 视觉精修与交互无障碍升级 + 已完成产物内联预览 + 双协作模式）
+## v1.4.0 搜索与多人协作
+
+- 在群聊侧栏或指挥台打开单群看板，输入 `#12` 精确定位任务，或输入 `@lin 周报 .md` 查找负责人、报告名和文件路径同时匹配的任务。空格分隔的词需要全部命中，英文忽略大小写。支持标题、进展、详情、负责人、产物标签和路径，不读取文件内容。搜索可叠加状态和成员筛选，按 `Esc` 清空搜索，切群后重置。
+- 「清理已结束」仅移除当前列表中已完成或已取消的任务。按钮显示数量，点击两次确认。确认期间看板变化会取消清理，请刷新后核对。清理会删除看板记录，原始交付文件保留。
+- 若队友先保存了同一任务，详情页会保留当前草稿。点「复制草稿」保存一份文本，再点「放弃草稿并刷新」核对最新内容。草稿只在当前详情页保留，关闭页面或离开任务前请先复制。编辑其他任务不会导致这项保存冲突。
+- 旧任务首次读取时 `revision` 默认为 `0`，无需迁移。若文件无法解析或包含无效的空任务，后台会阻止覆盖。请先备份并检查对应看板的 JSON 文件。
+
+### MCP 查询和更新
+
+调用 `group_task_list` 时可传 `{"roomTitle":"研发群","query":"@lin 周报","limit":10,"offset":0}`。`total` 是匹配总数，`count` 是本页数量，`counts` 仍是全群统计。用返回的 `nextOffset` 继续查询，值为 `null` 时结束。每页可取 1 至 200 项，省略分页参数保持原有返回范围。若 `boardVersion` 变化，请从第一页重新查询。
+
+通过 `group_task_get` 或 `group_task_list` 读取 `task.revision` 后，建议把它作为 `expectedRevision` 传给 `group_task_update` 或 `group_task_delete`。例如 `{"roomTitle":"研发群","task":"#12","expectedRevision":3,"progressNote":"周报已复核"}`。遇到 `TASK_CONFLICT` 时先重新读取任务，核对后再提交。旧客户端仍可省略该参数，此时不会检查写入冲突。
+
+## 核心特性
 
 - **视觉工艺重构、交互连续性与无障碍体验升级（v1.3.1 新增）**：
   - **视觉秩序与排版精修**：全面贯彻留白优先分组、零卡片套娃、极细描边、同心紧凑圆角（8/6/4px 体系）、克制单一强调色、同色明暗阶与三层明暗对比；统一使用语义状态小圆点配中性文字、等宽数字（`tabular-nums`）、基线对齐与标题平衡断行（`text-wrap: balance`），让右侧栏与跨群总览页视觉更利落。
@@ -50,7 +63,7 @@
 ## 安装方式
 
 1. **从插件市场安装**：在 CodexHost Web「插件」中心或 Desktop「设置 → 插件」搜索 **群聊任务协同看板 (MCP)** 一键安装。
-2. **手动导入 Release 包**：从 [Releases](https://github.com/lonehsigle/codexhost-group-task-board/releases/latest) 下载 `group-task-board-v1.3.1.zip`，在插件中心点击「导入插件」上传即可自动启用。
+2. **手动导入**。使用本地构建的 `dist/group-task-board-v1.4.0.zip` 或从 [Releases](https://github.com/lonehsigle/codexhost-group-task-board/releases/latest) 下载已发布的插件 ZIP，在插件中心选择「导入插件」，核对版本并启用。
 
 ## MCP 接入方式
 
@@ -76,7 +89,7 @@
 | `group_task_get` | 始终可用 | 读取单任务完整 Markdown 详情、优先级、依赖就绪状态、来源群消息原文摘要与交付产物（开启自动派发协作时含排队/派发与认领态） |
 | `group_task_create` | 始终可用 | 新建任务并记录优先级、前置依赖 `blockedBy`、归属、待协助标记、来源消息与交付产物（开启自动派发协作时支持 `dispatch` 排队/派发策略与空闲替代人选） |
 | `group_task_update` | 始终可用 | 更新状态/优先级/依赖/负责人/进展或锁内原子增删产物；完成任务时自动返回解锁下游任务与 Leader 汇报提示（开启自动派发协作时附带 `nextClaimableForActor` 接力提示） |
-| `group_task_delete` | 始终可用 | 按 UUID 或 `#shortId` 删除任务 |
+| `group_task_delete` | 始终可用 | 按 UUID 或 `#shortId` 删除任务，可用 `expectedRevision` 检查版本 |
 | `group_board_brief` | 始终可用 | 生成极简、绝对无 `@` 的 Markdown / compact 态势简报（可直接引用至群聊不误唤醒队友） |
 | `group_task_claim` | 仅开启自动派发协作 | 原子认领指定任务或自动认领调用者名下最高优先级的就绪任务（防并发抢单并校验前置依赖） |
 | `group_task_dispatch` | 仅开启自动派发协作 | 智能派发或挂起排队：成员空闲且依赖就绪时立即发原生 `@` 唤醒认领，成员忙碌/等待审批/依赖未就绪时自动挂看板排队待空闲派发 |
@@ -87,5 +100,11 @@
 
 ```bash
 npm test      # 运行存储、群聊解析、产物预览、官方桥接、双模式开关、空闲自动派发、MCP 工具与后端 RPC 全套单测
-npm run pack  # 打包 dist/package/ 与 dist/group-task-board-v1.3.1.zip
+npm run pack  # 打包 dist/package/ 与 dist/group-task-board-v1.4.0.zip
 ```
+
+## 开源许可
+
+自 v1.4.0 起，本项目采用 **GNU Lesser General Public License v3.0 only**（`LGPL-3.0-only`）。完整条款见 [LICENSE](LICENSE)，其引用的 GNU GPL v3 正文见 [licenses/COPYING.txt](licenses/COPYING.txt)。源码、构建脚本及测试随对应 GitHub 标签公开，运行 `npm run pack` 可重新构建插件安装包。
+
+原作者的版权声明与原 MIT 许可全文保留在 [licenses/LICENSE-MIT.txt](licenses/LICENSE-MIT.txt)。v1.3.1 及之前已经发布的 MIT 版本继续遵循其原有许可。

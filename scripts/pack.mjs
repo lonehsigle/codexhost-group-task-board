@@ -20,6 +20,7 @@ const copyTargets = [
   "manifest.json",
   "README.md",
   "LICENSE",
+  "licenses",
   "assets",
   "backend",
   "shared",

@@ -6,7 +6,7 @@ import {
   escapeHtml,
   formatRelativeTime,
 } from "../shared/format.mjs";
-import { createTranslator } from "../shared/i18n.mjs";
+import { actionError, createTranslator } from "../shared/i18n.mjs";
 
 function cleanJson(value) {
   if (value === null || value === undefined) return null;
@@ -719,9 +719,10 @@ export async function mount(root, api) {
         const taskId = btn.getAttribute("data-gtbp-task-id");
         if (!scopeId || !taskId) return;
         const task = findOverviewTask(scopeId, taskId);
+        if (!task) return;
         btn.disabled = true;
         try {
-          await invoke("task.update", { scopeId, taskId, patch: { needsHuman: false, actor: "human" } });
+          const updated = await invoke("task.update", { scopeId, taskId, patch: { needsHuman: false, actor: "human", expectedRevision: task.revision } });
           await refreshOverview();
           showToast(
             task ? `#${task.shortId} · ${t("card.clearNeedsHuman")}` : t("card.clearNeedsHuman"),
@@ -729,21 +730,17 @@ export async function mount(root, api) {
               actionLabel: t("toast.undo"),
               onAction: async () => {
                 try {
-                  await invoke("task.update", { scopeId, taskId, patch: { needsHuman: true, actor: "human" } });
+                  await invoke("task.update", { scopeId, taskId, patch: { needsHuman: true, actor: "human", expectedRevision: updated.task.revision } });
                   await refreshOverview();
                 } catch (err) {
-                  state.error = t("error.action", {
-                    message: err instanceof Error ? err.message : String(err),
-                  });
+                  state.error = actionError(err, t);
                   render();
                 }
               },
             },
           );
         } catch (error) {
-          state.error = t("error.action", {
-            message: error instanceof Error ? error.message : String(error),
-          });
+          state.error = actionError(error, t);
           render();
         }
       });
@@ -755,10 +752,11 @@ export async function mount(root, api) {
         const taskId = btn.getAttribute("data-gtbp-task-id");
         if (!scopeId || !taskId) return;
         const task = findOverviewTask(scopeId, taskId);
+        if (!task) return;
         const prevStatus = task?.status ?? null;
         btn.disabled = true;
         try {
-          await invoke("task.update", { scopeId, taskId, patch: { status: "done", actor: "human" } });
+          const updated = await invoke("task.update", { scopeId, taskId, patch: { status: "done", actor: "human", expectedRevision: task.revision } });
           await refreshOverview();
           if (task) {
             showToast(
@@ -771,7 +769,7 @@ export async function mount(root, api) {
                         await invoke("task.update", {
                           scopeId,
                           taskId,
-                          patch: { status: prevStatus, actor: "human" },
+                          patch: { status: prevStatus, actor: "human", expectedRevision: updated.task.revision },
                         });
                         await refreshOverview();
                         showToast(
@@ -781,9 +779,7 @@ export async function mount(root, api) {
                           }),
                         );
                       } catch (err) {
-                        state.error = t("error.action", {
-                          message: err instanceof Error ? err.message : String(err),
-                        });
+                        state.error = actionError(err, t);
                         render();
                       }
                     },
@@ -792,9 +788,7 @@ export async function mount(root, api) {
             );
           }
         } catch (error) {
-          state.error = t("error.action", {
-            message: error instanceof Error ? error.message : String(error),
-          });
+          state.error = actionError(error, t);
           render();
         }
       });

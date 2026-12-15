@@ -280,6 +280,7 @@ test("McpTaskServer supports Streamable HTTP, dual-mode 8/10 tools, slim roomTit
       authHeaders,
     );
     assert.equal(init.status, 200);
+    assert.equal(init.json.result.serverInfo.version, JSON.parse(await readFile("manifest.json", "utf8")).version);
     assert.equal(init.json.result.capabilities.tools.listChanged, true);
     assert.match(init.json.result.instructions, /Leader Mode/);
     assert.doesNotMatch(init.json.result.instructions, /group_task_claim/);
@@ -303,6 +304,10 @@ test("McpTaskServer supports Streamable HTTP, dual-mode 8/10 tools, slim roomTit
     );
     assert.equal(listManualTools.json.result.tools.length, 8);
     const manualToolNames = listManualTools.json.result.tools.map((t) => t.name);
+    const schemas = Object.fromEntries(listManualTools.json.result.tools.map((tool) => [tool.name, tool.inputSchema.properties]));
+    assert.equal(schemas.group_task_list.query.type, "string");
+    assert.equal(schemas.group_task_update.expectedRevision.minimum, 0);
+    assert.equal(schemas.group_task_delete.expectedRevision.minimum, 0);
     assert.ok(!manualToolNames.includes("group_task_claim"));
     assert.ok(!manualToolNames.includes("group_task_dispatch"));
 
@@ -494,6 +499,30 @@ test("McpTaskServer supports Streamable HTTP, dual-mode 8/10 tools, slim roomTit
     assert.match(filteredTodoList.json.result.content[0].text, /\[waits #1\]/);
     assert.doesNotMatch(filteredTodoList.json.result.content[0].text, /\[deps ready\]/);
 
+    const callTool = async (name, args) => {
+      const response = await rpc(status.url, {
+        jsonrpc: "2.0", id: 422, method: "tools/call",
+        params: { name, arguments: { roomId: ROOM_ID, ...args } },
+      }, authHeaders);
+      return response.json.result;
+    };
+    const query = { status: "todo", query: "@Codex RELEASE", limit: 1 };
+    const page = await callTool("group_task_list", query);
+    assert.match(page.content[0].text, /\[waits #1\]/);
+    assert.equal(page.structuredContent.counts.total, 3);
+    assert.equal(page.structuredContent.total, 2);
+    assert.equal(page.structuredContent.count, 1);
+    assert.equal(page.structuredContent.nextOffset, 1);
+    assert.equal(page.structuredContent.tasks[0].shortId, 2);
+    const last = await callTool("group_task_list", { ...query, offset: page.structuredContent.nextOffset });
+    assert.equal(last.structuredContent.tasks[0].shortId, 3);
+    assert.equal(last.structuredContent.nextOffset, null);
+    const files = await callTool("group_task_list", { query: "#1 mcp-spec.md @claude" });
+    assert.equal(files.structuredContent.tasks[0].id, createdTask.id);
+    for (const invalid of [{ offset: -1 }, { limit: 201 }, { limit: 0 }, { query: true }]) {
+      assert.equal((await callTool("group_task_list", invalid)).isError, true);
+    }
+
     // Regression: group_task_update without actor/threadId/you defaults updatedBy to "agent", not "human"
     const anonUpdate = await rpc(
       status.url,
@@ -514,6 +543,11 @@ test("McpTaskServer supports Streamable HTTP, dual-mode 8/10 tools, slim roomTit
     );
     assert.equal(anonUpdate.json.result.isError, false);
     assert.equal(anonUpdate.json.result.structuredContent.task.updatedBy, "agent");
+    for (const name of ["group_task_update", "group_task_delete"]) {
+      const stale = await callTool(name, { task: "#2", expectedRevision: page.structuredContent.tasks[0].revision });
+      assert.equal(stale.isError, true);
+      assert.match(stale.content[0].text, /TASK_CONFLICT/);
+    }
 
     // 4. group_task_get returns source message #5 excerpt & dependency info
     const getRes = await rpc(
@@ -902,6 +936,13 @@ test("backend activate(ctx) integrates Host bridge (follow-up, system notice, sh
 
     // Clear completed tasks
     await handlers.get("task.update")({ scopeId: ROOM_ID, taskId: created.task.id, patch: { status: "done" } });
+    const completed = await handlers.get("task.create")({ scopeId: ROOM_ID, title: "Keep this one", status: "done" });
+    const selection = { scopeId: ROOM_ID, taskIds: [created.task.id], expectedBoardVersion: completed.board.boardVersion };
+    await assert.rejects(handlers.get("tasks.clearCompleted")({ ...selection, expectedBoardVersion: 0 }), /BOARD_CONFLICT/);
+    const selected = await handlers.get("tasks.clearCompleted")(selection);
+    assert.equal(selected.removedCount, 1);
+    assert.equal(selected.board.tasks.some((task) => task.id === completed.task.id), true);
+    assert.equal(selected.board.tasks.some((task) => task.id === created.task.id), false);
     const cleared = await handlers.get("tasks.clearCompleted")({ scopeId: ROOM_ID });
     strictJsonCheck(cleared);
     assert.equal(cleared.removedCount, 1);
@@ -910,7 +951,7 @@ test("backend activate(ctx) integrates Host bridge (follow-up, system notice, sh
     // Manifest sanity check (autoDispatchOnIdle defaults to false)
     const manifest = JSON.parse(await readFile(path.resolve("manifest.json"), "utf8"));
     assert.equal(manifest.manifestVersion, 2);
-    assert.equal(manifest.version, "1.3.1");
+    assert.equal(manifest.version, "1.4.0");
     const autoDispatchSchema = manifest.settingsSchema.find((s) => s.key === "autoDispatchOnIdle");
     assert.equal(autoDispatchSchema?.default, false);
   } finally {

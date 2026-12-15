@@ -1,5 +1,6 @@
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
+import { MAX_QUERY_LENGTH, searchTasks } from "../shared/task-query.mjs";
 import {
   GroupTaskDispatcher,
   listIdleCandidates,
@@ -20,6 +21,7 @@ import {
   formatBoardMarkdownBrief,
   isTaskAssignedToMember,
   isTaskUnassigned,
+  MAX_TASKS_PER_BOARD,
   resolveActorDisplay,
   resolveTaskAssigneeDisplay,
   stripLeadingAt,
@@ -31,7 +33,12 @@ import {
 
 const SERVER_INFO = {
   name: "codexhost-group-task-board",
-  version: "1.3.1",
+  version: "1.4.0",
+};
+const EXPECTED_REVISION = {
+  type: "integer",
+  minimum: 0,
+  description: "Pass task.revision from a previous read to reject stale writes. On TASK_CONFLICT, read the task again.",
 };
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-03-26", "2024-11-05", "2025-06-18"]);
 const MAX_BODY_BYTES = 1024 * 1024;
@@ -117,11 +124,18 @@ export const MCP_TOOL_DEFINITIONS = [
   {
     name: "group_task_list",
     description:
-      "List tasks on a group chat room's shared task board and return a compact @-free Markdown brief plus structured tasks. Identify the room via roomId, roomTitle (from <codexhost_group room='...'>), threadId, or cwd.",
+      "Search a group's tasks and return a Markdown brief plus structured tasks. Use limit and offset to page through matches. Restart at offset 0 if boardVersion changes.",
     inputSchema: {
       type: "object",
       properties: {
         ...ROOM_LOCATOR_PROPERTIES,
+        query: {
+          type: "string",
+          maxLength: MAX_QUERY_LENGTH,
+          description: "Match all words across title, notes, detail, owner and artifact labels/paths. #12 matches a task number exactly and @name searches owners.",
+        },
+        limit: { type: "integer", minimum: 1, maximum: MAX_TASKS_PER_BOARD, description: "Page size. Omit to return all matches." },
+        offset: { type: "integer", minimum: 0, description: "Number of matching tasks to skip, default 0." },
         status: {
           type: "string",
           enum: TASK_STATUSES,
@@ -254,6 +268,7 @@ export const MCP_TOOL_DEFINITIONS = [
       properties: {
         ...ROOM_LOCATOR_PROPERTIES,
         task: { type: "string", description: "Task UUID, '#1', or '1'." },
+        expectedRevision: EXPECTED_REVISION,
         title: { type: "string" },
         status: { type: "string", enum: TASK_STATUSES },
         priority: { type: "string", enum: TASK_PRIORITIES },
@@ -371,6 +386,7 @@ export const MCP_TOOL_DEFINITIONS = [
       properties: {
         ...ROOM_LOCATOR_PROPERTIES,
         task: { type: "string", description: "Task UUID, '#1', or '1'." },
+        expectedRevision: EXPECTED_REVISION,
       },
       required: ["task"],
       additionalProperties: false,
@@ -726,8 +742,7 @@ export class McpTaskServer {
       const summaries = await Promise.all(
         rooms.map(async (rawRoom) => {
           const room = await this.#enrichRoom(rawRoom, runtimeMap);
-          const board = await this.#store.getBoard(room.roomId);
-          const counts = summarizeBoardCounts(board.tasks);
+          const summary = await this.#store.getRoomSummary(room.roomId);
           const leader = getRoomLeader(room);
           const activeMembers = room.members.filter((m) => m.status !== "removed");
           const idleMembersCount = activeMembers.filter(
@@ -750,8 +765,7 @@ export class McpTaskServer {
             unmentionedPolicy: room.unmentionedPolicy,
             lastSeq: room.lastSeq,
             memoryVersion: room.memoryVersion,
-            boardVersion: board.boardVersion,
-            counts,
+            ...summary,
             liveActivity: {
               ...(room.liveActivity ?? { runningCount: 0, waitingCount: 0 }),
               idleCount: idleMembersCount,
@@ -985,7 +999,7 @@ export class McpTaskServer {
         const member = resolveMemberRef(room, ref);
         const normalized = stripLeadingAt(ref).toLowerCase();
         tasks = tasks.filter((t) => {
-          if (member && t.assigneeMemberId && t.assigneeMemberId === member.memberId) return true;
+          if (member && t.assigneeMemberId) return t.assigneeMemberId === member.memberId;
           const resolved = resolveTaskAssigneeDisplay(t, room);
           const name = (resolved.name ?? "").toLowerCase();
           return (
@@ -995,6 +1009,14 @@ export class McpTaskServer {
           );
         });
       }
+      const { offset = 0, limit = MAX_TASKS_PER_BOARD } = args;
+      if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("offset must be a non-negative integer");
+      if (!Number.isInteger(limit) || limit < 1 || limit > MAX_TASKS_PER_BOARD) {
+        throw new Error(`limit must be an integer from 1 to ${MAX_TASKS_PER_BOARD}`);
+      }
+      const matches = searchTasks(tasks, args.query, room);
+      tasks = matches.slice(offset, offset + limit);
+      const nextOffset = offset + tasks.length < matches.length ? offset + tasks.length : null;
       const filteredBoard = { ...board, tasks };
       const leader = room ? getRoomLeader(room) : null;
       return {
@@ -1008,6 +1030,10 @@ export class McpTaskServer {
           relayPaused: room?.relayPaused ?? false,
           boardVersion: board.boardVersion,
           counts: summarizeBoardCounts(board.tasks),
+          total: matches.length,
+          count: tasks.length,
+          offset,
+          nextOffset,
           tasks,
         },
       };
@@ -1501,7 +1527,7 @@ export class McpTaskServer {
     }
 
     if (name === "group_task_delete") {
-      const { board, deleted } = await this.#store.deleteTask(scopeId, args.task);
+      const { board, deleted } = await this.#store.deleteTask(scopeId, args.task, args.expectedRevision);
       if (this.#dispatcher) {
         void this.#dispatcher.syncWatcher().catch(() => undefined);
       }

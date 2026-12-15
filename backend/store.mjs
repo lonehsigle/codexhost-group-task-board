@@ -252,6 +252,7 @@ function sanitizeStoredTask(raw) {
         : rawDispatchState;
   return {
     id,
+    revision: Number.isSafeInteger(raw.revision) && raw.revision >= 0 ? raw.revision : 0,
     shortId,
     title,
     status,
@@ -306,6 +307,12 @@ function sanitizeStoredTask(raw) {
     updatedAt,
     completedAt: typeof raw.completedAt === "string" && raw.completedAt ? raw.completedAt : null,
   };
+}
+
+function checkRevision(task, expectedRevision) {
+  if (expectedRevision !== undefined && expectedRevision !== task.revision) {
+    throw new Error(`TASK_CONFLICT: Task #${task.shortId} changed. Read it again before retrying.`);
+  }
 }
 
 function normalizeStatus(raw, fallback = "todo") {
@@ -661,9 +668,8 @@ export class TaskBoardStore {
     }
     try {
       const parsed = JSON.parse(text);
-      const tasks = Array.isArray(parsed.tasks)
-        ? parsed.tasks.map(sanitizeStoredTask).filter((item) => item !== null)
-        : [];
+      const tasks = parsed.tasks.map(sanitizeStoredTask);
+      if (tasks.includes(null)) throw new Error("Invalid task");
       const maxShortId = tasks.reduce((max, item) => Math.max(max, item.shortId), 0);
       return {
         version: 1,
@@ -680,13 +686,23 @@ export class TaskBoardStore {
         tasks,
       };
     } catch {
-      return emptyBoard(scopeId);
+      throw new Error("BOARD_DATA_INVALID: Cannot read this board. Check the saved data before retrying.");
     }
   }
 
   async getBoard(rawScopeId) {
     const scopeId = validateScopeId(rawScopeId);
     return this.#withLock(scopeId, () => this.#readUnlocked(scopeId));
+  }
+
+  async getRoomSummary(scopeId) {
+    try {
+      const board = await this.getBoard(scopeId);
+      return { boardVersion: board.boardVersion, counts: summarizeBoardCounts(board.tasks) };
+    } catch (error) {
+      if (!error.message?.startsWith("BOARD_DATA_INVALID:")) throw error;
+      return { boardVersion: null, counts: summarizeBoardCounts([]), boardError: "BOARD_DATA_INVALID" };
+    }
   }
 
   async listAllBoards() {
@@ -708,9 +724,8 @@ export class TaskBoardStore {
               typeof parsed.scopeId === "string" && parsed.scopeId
                 ? parsed.scopeId
                 : name.slice(0, -".json".length);
-            const tasks = Array.isArray(parsed.tasks)
-              ? parsed.tasks.map(sanitizeStoredTask).filter((item) => item !== null)
-              : [];
+            const tasks = parsed.tasks.map(sanitizeStoredTask);
+            if (tasks.includes(null)) return null;
             return {
               version: 1,
               scopeId,
@@ -796,6 +811,7 @@ export class TaskBoardStore {
             : requestedDispatch;
       const task = {
         id: randomUUID(),
+        revision: 1,
         shortId,
         title,
         status,
@@ -847,6 +863,7 @@ export class TaskBoardStore {
       const idx = resolveTaskIndex(board.tasks, selector);
       if (idx === -1) throw new Error(`Task not found: ${String(selector)}`);
       const current = board.tasks[idx];
+      checkRevision(current, patch.expectedRevision);
       const next = {
         ...current,
         artifacts: [...current.artifacts],
@@ -1084,6 +1101,7 @@ export class TaskBoardStore {
         return { board, task: current, changed: false, newlyUnblocked: [] };
       }
       const now = new Date().toISOString();
+      next.revision = current.revision + 1;
       next.updatedAt = now;
       next.updatedBy = actor;
       board.tasks[idx] = next;
@@ -1219,6 +1237,7 @@ export class TaskBoardStore {
       const now = new Date().toISOString();
       const next = {
         ...current,
+        revision: current.revision + 1,
         status: "in_progress",
         assignee: effectiveName || current.assignee,
         assigneeMemberId: effectiveMemberId ?? current.assigneeMemberId,
@@ -1257,12 +1276,13 @@ export class TaskBoardStore {
     });
   }
 
-  async deleteTask(rawScopeId, selector) {
+  async deleteTask(rawScopeId, selector, expectedRevision) {
     const scopeId = validateScopeId(rawScopeId);
     return this.#withLock(scopeId, async () => {
       const board = await this.#readUnlocked(scopeId);
       const idx = resolveTaskIndex(board.tasks, selector);
       if (idx === -1) throw new Error(`Task not found: ${String(selector)}`);
+      checkRevision(board.tasks[idx], expectedRevision);
       const [removed] = board.tasks.splice(idx, 1);
       const now = new Date().toISOString();
       board.boardVersion += 1;
@@ -1272,15 +1292,21 @@ export class TaskBoardStore {
     });
   }
 
-  /** Remove all done/cancelled tasks while keeping `nextShortId` monotonic. */
-  async clearCompleted(rawScopeId) {
+  async clearCompleted(rawScopeId, { taskIds, expectedBoardVersion } = {}) {
     const scopeId = validateScopeId(rawScopeId);
+    if (taskIds !== undefined && (!Array.isArray(taskIds) || taskIds.some((id) => typeof id !== "string" || !id))) {
+      throw new Error("Expected an array of task IDs");
+    }
+    const selected = taskIds === undefined ? null : new Set(taskIds);
     return this.#withLock(scopeId, async () => {
       const board = await this.#readUnlocked(scopeId);
+      if (expectedBoardVersion !== undefined && expectedBoardVersion !== board.boardVersion) {
+        throw new Error("BOARD_CONFLICT: The board changed. Refresh and confirm the selection again.");
+      }
       const kept = [];
       let removedCount = 0;
       for (const task of board.tasks) {
-        if (task.status === "done" || task.status === "cancelled") {
+        if ((!selected || selected.has(task.id)) && (task.status === "done" || task.status === "cancelled")) {
           removedCount += 1;
         } else {
           kept.push(task);

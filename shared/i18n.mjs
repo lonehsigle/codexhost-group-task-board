@@ -54,9 +54,19 @@ const ZH = {
   "summary.counts": "进行中 {inProgress} · 待办 {todo} · 已完成 {done}",
   "summary.queued": "{count} 项排队待认领",
   "summary.needsHuman": "{count} 项待你协助",
-  "summary.clearDone": "清理已完成",
+  "summary.clearDone": "清理已结束 ({count})",
+  "summary.clearHint": "仅清理当前列表中的已完成和已取消任务",
   "summary.clearDoneConfirm": "确认清理 {count} 项？",
-  "summary.clearedDone": "已清理 {count} 项已完成任务",
+  "summary.clearedDone": "已清理 {count} 项已结束任务",
+  "search.placeholder": "搜索任务、产物、#编号或 @负责人",
+  "search.label": "搜索当前列表，多个关键词用空格分隔",
+  "search.count": "{count} / {total} 项",
+  "error.taskConflict": "任务已被更新，本次操作未写入。请刷新后重试。",
+  "error.boardConflict": "看板已更新，本次未清理。请刷新后重新确认。",
+  "error.invalidBoard": "无法读取看板数据，已停止写入。请检查或恢复看板文件。",
+  "detail.conflict": "队友已修改这项任务。你的草稿仍在，可先复制，再加载最新版。",
+  "detail.copyDraft": "复制草稿",
+  "detail.reload": "放弃草稿并刷新",
   "filter.all": "全部",
   "filter.queued": "待认领",
   "filter.needsHuman": "待我协助",
@@ -324,9 +334,19 @@ const EN = {
   "summary.counts": "{inProgress} active · {todo} todo · {done} done",
   "summary.queued": "{count} queued",
   "summary.needsHuman": "{count} needs you",
-  "summary.clearDone": "Clear done",
+  "summary.clearDone": "Clear closed ({count})",
+  "summary.clearHint": "Clear only completed and cancelled tasks in the current list",
   "summary.clearDoneConfirm": "Clear {count}?",
-  "summary.clearedDone": "Cleared {count} completed tasks",
+  "summary.clearedDone": "Cleared {count} closed tasks",
+  "search.placeholder": "Search tasks, files, #ID or @owner",
+  "search.label": "Search this list. Separate keywords with spaces.",
+  "search.count": "{count} / {total}",
+  "error.taskConflict": "The task changed. Nothing was written. Refresh and try again.",
+  "error.boardConflict": "The board changed. Nothing was cleared. Refresh and confirm again.",
+  "error.invalidBoard": "Cannot read the board. Writes have stopped. Check or restore the board file.",
+  "detail.conflict": "This task changed. Your draft is still here. Copy it before loading the latest version.",
+  "detail.copyDraft": "Copy draft",
+  "detail.reload": "Discard draft and reload",
   "filter.all": "All",
   "filter.queued": "Claimable",
   "filter.needsHuman": "Needs you",
@@ -540,6 +560,14 @@ const EN = {
 
 export function isChineseLocale(locale) {
   return typeof locale === "string" && locale.toLowerCase().startsWith("zh");
+}
+
+export function actionError(error, translate, fallback = "error.action") {
+  const message = error instanceof Error ? error.message : String(error);
+  if (message.includes("TASK_CONFLICT:")) return translate("error.taskConflict");
+  if (message.includes("BOARD_CONFLICT:")) return translate("error.boardConflict");
+  if (message.includes("BOARD_DATA_INVALID:")) return translate("error.invalidBoard");
+  return translate(fallback, { message });
 }
 
 export function createTranslator(locale) {

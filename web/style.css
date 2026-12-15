@@ -1208,6 +1208,24 @@ body[data-theme="dark"] .gtb-shell,
    Filter Bar (Same-hue tonal active tab, baseline tabular counts)
    ========================================================================== */
 
+.gtb-task-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 14px 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.gtb-task-search .gtb-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.gtb-list > [hidden],
+.gtb-summary-right > [hidden] {
+  display: none;
+}
+
 .gtb-filters {
   display: flex;
   align-items: center;

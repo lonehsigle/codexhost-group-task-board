@@ -7,7 +7,8 @@ import {
   renderSafeMarkdown,
   resolveMemberAccentColor,
 } from "./format.mjs";
-import { createTranslator } from "./i18n.mjs";
+import { actionError, createTranslator } from "./i18n.mjs";
+import { MAX_QUERY_LENGTH, searchTasks } from "./task-query.mjs";
 
 const STATUS_ORDER = ["todo", "in_progress", "blocked", "done", "cancelled"];
 const PRIORITY_ORDER = ["high", "normal", "low"];
@@ -225,7 +226,7 @@ function filterTasks(tasks, filter, memberFilterId, room) {
   if (memberFilterId) {
     const targetMember = (room?.members ?? []).find((m) => m.memberId === memberFilterId) ?? null;
     list = list.filter((t) => {
-      if (t.assigneeMemberId === memberFilterId) return true;
+      if (t.assigneeMemberId) return t.assigneeMemberId === memberFilterId;
       if (!targetMember || !t.assignee) return false;
       const norm = stripAt(t.assignee).toLowerCase();
       return (
@@ -303,6 +304,7 @@ export function mountTaskBoardView({
     defaultAssignLeader: true,
     autoDispatchOnIdle: false,
     filter: "all",
+    query: "",
     memberFilterId: null,
     reassigningTaskId: null,
     showCreateOptions: false,
@@ -328,7 +330,7 @@ export function mountTaskBoardView({
     showMoreMenu: false,
     pendingExternalVersion: null,
     confirmDeleteTaskId: null,
-    confirmClearDone: false,
+    confirmClearDone: null,
     loading: true,
     busy: false,
     toast: null,
@@ -342,6 +344,7 @@ export function mountTaskBoardView({
   let activeLoadSeq = 0;
   let sessionSeq = 0;
   let previewSeq = 0;
+  let messageSeq = 0;
   let postingNotice = false;
   let removeDocClickListener = null;
   let lastViewKey = null;
@@ -421,21 +424,19 @@ export function mountTaskBoardView({
     }
   }
 
-  async function restoreTaskStatus(taskId, shortId, prevStatus) {
+  async function restoreTaskStatus(taskId, shortId, prevStatus, expectedRevision) {
     if (!taskId || !prevStatus || !state.scopeId) return;
     try {
       const res = await invoke("task.update", {
         scopeId: state.scopeId,
         taskId,
-        patch: { status: prevStatus, actor: "human" },
+        patch: { status: prevStatus, actor: "human", expectedRevision },
       });
-      applyMutationResponse(res);
+      if (!applyMutationResponse(res)) return;
       render();
       showToast(t("toast.statusRestored", { shortId, status: t(`status.${prevStatus}`) }));
     } catch (error) {
-      state.error = t("error.action", {
-        message: error instanceof Error ? error.message : String(error),
-      });
+      state.error = actionError(error, t);
       render();
     }
   }
@@ -448,7 +449,7 @@ export function mountTaskBoardView({
           captureDetailDraftFromDom();
         }
         state.confirmDeleteTaskId = null;
-        state.confirmClearDone = false;
+        state.confirmClearDone = null;
         render();
       }
     }, 3200);
@@ -479,7 +480,7 @@ export function mountTaskBoardView({
     return `${room.roomId}|${room.rosterVersion}|${room.memoryVersion}|${room.relayPaused ? 1 : 0}|${room.leaderMemberId ?? ""}|${memberSig}`;
   }
 
-  async function loadBoard({ silent = false } = {}) {
+  async function loadBoard({ silent = false, discardDraft = false } = {}) {
     if (disposed) return;
     if (silent && activeLoadSeq !== 0) return;
     const reqSeq = ++loadSeq;
@@ -488,6 +489,25 @@ export function mountTaskBoardView({
     const requestedSessionId = state.sessionId;
     const requestedManualOverride = state.manualScopeOverride;
     if (!silent) {
+      if (state.board.scopeId !== requestedScopeId) {
+        state.query = "";
+        state.filter = "all";
+        state.confirmDeleteTaskId = null;
+        state.confirmClearDone = null;
+        state.toast = null;
+        state.room = null;
+        state.board = { scopeId: requestedScopeId, boardVersion: 0, tasks: [] };
+        state.counts = { total: 0, open: 0, todo: 0, inProgress: 0, blocked: 0, done: 0, cancelled: 0, needsHuman: 0 };
+        state.sourceMessages = {};
+        state.recentMessages = [];
+        messageSeq += 1;
+        state.recentMessagesLoading = false;
+        state.pickedSourceMessageSeq = null;
+        state.pickedAttachments = [];
+        state.showRecentMessages = false;
+        state.brief = "";
+        lastListScrollTop = 0;
+      }
       state.loading = true;
       state.error = null;
       render();
@@ -541,6 +561,23 @@ export function mountTaskBoardView({
         return;
       }
 
+      if (sameScope && !discardDraft && state.detailDirty && state.detailDraft &&
+          !payload.board?.tasks.some((item) => item.id === state.detailDraft.taskId)) {
+        state.loading = false;
+        state.detailDraft.conflict = true;
+        render();
+        return;
+      }
+
+      if (payload.scopeId !== state.board.scopeId) {
+        state.query = "";
+        state.memberFilterId = null;
+        state.filter = "all";
+        state.confirmDeleteTaskId = null;
+        state.toast = null;
+        lastListScrollTop = 0;
+      }
+      if (incomingVersion !== state.board.boardVersion) state.confirmDeleteTaskId = null;
       if (sameScope && !state.selectedTaskId) {
         captureCreateDraftFromDom();
       }
@@ -572,6 +609,7 @@ export function mountTaskBoardView({
       ) {
         state.memberFilterId = null;
       }
+      if (discardDraft) state.detailDirty = false;
       if (state.selectedTaskId) {
         const currentTask =
           state.board.tasks.find((item) => item.id === state.selectedTaskId) ?? null;
@@ -581,6 +619,8 @@ export function mountTaskBoardView({
           state.detailDirty = false;
         } else if (!state.detailDirty) {
           initDetailDraft(currentTask);
+        } else if (state.detailDraft && state.detailDraft.revision !== currentTask.revision) {
+          state.detailDraft.conflict = true;
         }
       }
       if (state.artifactPreview) {
@@ -597,9 +637,7 @@ export function mountTaskBoardView({
       if (disposed || reqSeq !== loadSeq) return;
       state.loading = false;
       if (!silent) {
-        state.error = t("error.load", {
-          message: error instanceof Error ? error.message : String(error),
-        });
+        state.error = actionError(error, t, "error.load");
         render();
       }
     } finally {
@@ -683,7 +721,7 @@ export function mountTaskBoardView({
       const val = m.memberId;
       const isSelected =
         (selectedMemberId && selectedMemberId === m.memberId) ||
-        (normSelected &&
+        (!selectedMemberId && normSelected &&
           (normSelected === String(m.displayName ?? "").toLowerCase() ||
             normSelected === String(m.handle ?? "").toLowerCase()));
       if (isSelected) matched = true;
@@ -877,6 +915,8 @@ export function mountTaskBoardView({
     const resolvedMember = resolveMemberForTask(state.room, task);
     state.detailDraft = {
       taskId: task.id,
+      revision: task.revision,
+      conflict: false,
       title: task.title,
       status: task.status,
       priority: task.priority ?? "normal",
@@ -1441,13 +1481,18 @@ export function mountTaskBoardView({
           </button>
         </div>
 
+        ${draft.conflict ? `<div class="gtb-error" role="alert">
+          <p>${escapeHtml(t("detail.conflict"))}</p>
+          <button type="button" class="gtb-btn-secondary" data-gtb-copy-draft>${escapeHtml(t("detail.copyDraft"))}</button>
+          <button type="button" class="gtb-btn-ghost" data-gtb-discard-draft>${escapeHtml(t("detail.reload"))}</button>
+        </div>` : ""}
         ${detailDispatchBanner}
 
         ${isDoneTask ? artifactsBoxHtml : ""}
 
         ${sourceMsgHtml}
 
-        <form class="gtb-detail-form" data-gtb-detail-form>
+        <form class="gtb-detail-form" data-gtb-detail-form${draft.saving ? " inert" : ""}>
           ${isDoneTask ? `<div class="gtb-section-title">${escapeHtml(t("detail.editSectionTitle"))}</div>` : ""}
           <label class="gtb-field">
             <span>${escapeHtml(t("detail.titleLabel"))}</span>
@@ -1503,7 +1548,7 @@ export function mountTaskBoardView({
           </div>
 
           <div class="gtb-detail-actions">
-            <button type="submit" class="gtb-btn-primary" data-gtb-detail-save>${escapeHtml(t("detail.save"))}</button>
+            <button type="submit" class="gtb-btn-primary" data-gtb-detail-save${draft.conflict || draft.saving ? " disabled" : ""}>${escapeHtml(t(draft.saving ? "detail.saving" : "detail.save"))}</button>
             ${
               !isDoneTask
                 ? canSendDirect
@@ -1855,6 +1900,40 @@ export function mountTaskBoardView({
     `;
   }
 
+  function updateSearchResults(tasks, resetScroll = false) {
+    const matches = searchTasks(tasks, state.query, state.room);
+    const visibleIds = new Set(matches.map((task) => task.id));
+    for (const card of root.querySelectorAll("[data-gtb-task-id]")) {
+      card.hidden = !visibleIds.has(card.getAttribute("data-gtb-task-id"));
+    }
+    const count = root.querySelector("[data-gtb-match-count]");
+    if (count) count.textContent = t("search.count", { count: matches.length, total: tasks.length });
+    const empty = root.querySelector("[data-gtb-empty]");
+    if (empty) empty.hidden = matches.length !== 0;
+    const summary = root.querySelector("[data-gtb-done-summary]");
+    if (summary) {
+      const artifacts = matches.reduce((sum, task) => sum + task.artifacts.length, 0);
+      summary.hidden = matches.length === 0;
+      summary.querySelector("[data-gtb-done-text]").textContent = t(
+        artifacts ? "done.summaryBar" : "done.summaryNoArtifacts",
+        { tasks: matches.length, artifacts },
+      );
+    }
+    const list = root.querySelector(".gtb-list");
+    if (list && resetScroll) list.scrollTop = 0;
+    const clear = root.querySelector("[data-gtb-clear-done]");
+    if (!clear) return;
+    const taskIds = matches.filter((task) => task.status === "done" || task.status === "cancelled").map((task) => task.id);
+    const selection = { scopeId: state.scopeId, expectedBoardVersion: state.board.boardVersion, taskIds };
+    const confirming = JSON.stringify(state.confirmClearDone) === JSON.stringify(selection);
+    if (!confirming) state.confirmClearDone = null;
+    clear.hidden = taskIds.length === 0;
+    clear.classList.toggle("gtb-danger-text", confirming);
+    clear.classList.toggle("is-confirming", confirming);
+    clear.textContent = t(confirming ? "summary.clearDoneConfirm" : "summary.clearDone", { count: taskIds.length });
+    return selection;
+  }
+
   function render() {
     if (disposed) return;
     if (removeDocClickListener) {
@@ -1866,7 +1945,7 @@ export function mountTaskBoardView({
     const prevListEl = root.querySelector(".gtb-list");
     const prevDetailEl = root.querySelector(".gtb-detail");
     const prevViewerStageEl = root.querySelector(".gtb-viewer-stage");
-    if (prevListEl) {
+    if (prevListEl && !state.loading) {
       lastListScrollTop = prevListEl.scrollTop;
     }
     const prevDetailScrollTop = prevDetailEl ? prevDetailEl.scrollTop : 0;
@@ -1973,22 +2052,6 @@ export function mountTaskBoardView({
       state.scopeId.startsWith("session:draft-") &&
       state.rooms.length > 0;
 
-    const doneBannerHtml = (() => {
-      if (state.filter !== "done" || filtered.length === 0) return "";
-      const doneArtifactsCount = filtered.reduce(
-        (sum, item) => sum + (Array.isArray(item.artifacts) ? item.artifacts.length : 0),
-        0,
-      );
-      const summaryText =
-        doneArtifactsCount > 0
-          ? t("done.summaryBar", { tasks: filtered.length, artifacts: doneArtifactsCount })
-          : t("done.summaryNoArtifacts", { tasks: filtered.length });
-      return `<div class="gtb-done-banner">
-        <span class="gtb-done-banner-icon" aria-hidden="true">${ARTIFACT_FILE_SVG}</span>
-        <span>${escapeHtml(summaryText)}</span>
-      </div>`;
-    })();
-
     const bodyHtml = state.artifactPreview
       ? renderArtifactViewer()
       : selectedTask
@@ -2064,23 +2127,28 @@ export function mountTaskBoardView({
           }
         </form>
 
+        <div class="gtb-task-search" role="search">
+          <input type="search" class="gtb-input" data-gtb-search maxlength="${MAX_QUERY_LENGTH}" value="${escapeHtml(state.query)}" placeholder="${escapeHtml(t("search.placeholder"))}" aria-label="${escapeHtml(t("search.label"))}" autocomplete="off"${state.loading ? " disabled" : ""} />
+          <span class="gtb-muted" role="status" data-gtb-match-count></span>
+        </div>
         <div class="gtb-filters">${filtersHtml}</div>
 
         <div class="gtb-list">
-          ${doneBannerHtml}
+          ${state.filter === "done" ? `<div class="gtb-done-banner" data-gtb-done-summary hidden>
+            <span class="gtb-done-banner-icon" aria-hidden="true">${ARTIFACT_FILE_SVG}</span>
+            <span data-gtb-done-text></span>
+          </div>` : ""}
           ${
             state.loading
               ? `<div class="gtb-empty"><span class="gtb-muted">Loading…</span></div>`
-              : filtered.length === 0
-                ? `<div class="gtb-empty">
+              : `<div class="gtb-empty" data-gtb-empty hidden>
                     <div class="gtb-empty-title">${escapeHtml(state.board.tasks.length === 0 ? t("empty.title") : t("empty.filter"))}</div>
                     ${
                       state.board.tasks.length === 0
                         ? `<p class="gtb-empty-body">${escapeHtml(t("empty.body"))}</p>`
                         : `<button type="button" class="gtb-btn-ghost gtb-empty-reset-btn" data-gtb-reset-filters>${escapeHtml(t("empty.resetFilters"))}</button>`
                     }
-                  </div>`
-                : filtered.map((task) => renderTaskCard(task, tasksByShortId)).join("")
+                  </div>${filtered.map((task) => renderTaskCard(task, tasksByShortId)).join("")}`
           }
         </div>
       `;
@@ -2159,12 +2227,8 @@ export function mountTaskBoardView({
                 : ""
             }
             ${
-              doneTotal > 0
-                ? `<button type="button" class="gtb-btn-ghost${state.confirmClearDone ? " gtb-danger-text is-confirming" : ""}" data-gtb-clear-done>${escapeHtml(
-                    state.confirmClearDone
-                      ? t("summary.clearDoneConfirm", { count: doneTotal })
-                      : t("summary.clearDone"),
-                  )}</button>`
+              !state.loading && !selectedTask && !state.artifactPreview && doneTotal > 0
+                ? `<button type="button" class="gtb-btn-ghost" data-gtb-clear-done hidden title="${escapeHtml(t("summary.clearHint"))}"></button>`
                 : ""
             }
           </div>
@@ -2187,7 +2251,7 @@ export function mountTaskBoardView({
       </div>
     `;
 
-    bindEvents();
+    bindEvents(filtered);
     bindToastAction();
 
     const nextViewKey = state.artifactPreview
@@ -2214,7 +2278,12 @@ export function mountTaskBoardView({
   }
 
   function applyMutationResponse(res) {
+    const scopeId = res.scopeId ?? res.roomId ?? res.board.scopeId;
+    if (disposed || scopeId !== state.scopeId || res.board.boardVersion < state.board.boardVersion) return false;
     loadSeq += 1;
+    state.loading = false;
+    state.confirmDeleteTaskId = null;
+    state.confirmClearDone = null;
     state.board = res.board;
     state.counts = res.counts;
     if (typeof res.brief === "string") state.brief = res.brief;
@@ -2225,9 +2294,60 @@ export function mountTaskBoardView({
     state.error = null;
     notifyHostTitle();
     onBoardChanged?.(res);
+    return true;
   }
 
-  function bindEvents() {
+  function handleDetailError(error, draft) {
+    if (disposed || !draft || state.detailDraft !== draft) return;
+    if (/TASK_CONFLICT:|Task not found:/u.test(String(error))) {
+      state.detailDirty = true;
+      draft.conflict = true;
+      state.error = null;
+    } else {
+      state.error = actionError(error, t);
+    }
+    render();
+    if (draft.conflict) root.querySelector("[data-gtb-detail-pane]")?.scrollTo?.(0, 0);
+  }
+
+  async function updateArtifacts(task, patch) {
+    const draft = state.detailDraft;
+    if (!draft || draft.taskId !== task.id || draft.saving || draft.conflict) return;
+    captureDetailDraftFromDom();
+    try {
+      const res = await invoke("task.update", {
+        scopeId: state.scopeId,
+        taskId: task.id,
+        patch: { ...patch, expectedRevision: draft.revision, actor: "human" },
+      });
+      if (!applyMutationResponse(res)) return;
+      if (state.detailDraft === draft) draft.revision = res.task.revision;
+      render();
+    } catch (error) {
+      handleDetailError(error, draft);
+    }
+  }
+
+  function bindEvents(filtered) {
+    const search = root.querySelector("[data-gtb-search]");
+    let selection = search && !state.loading ? updateSearchResults(filtered) : null;
+    const updateQuery = () => {
+      if (state.query === search.value) return;
+      state.query = search.value;
+      state.confirmClearDone = null;
+      selection = updateSearchResults(filtered, true);
+    };
+    search?.addEventListener("input", (event) => {
+      if (!event.isComposing) updateQuery();
+    });
+    search?.addEventListener("compositionend", updateQuery);
+    search?.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && !event.isComposing && search.value) {
+        event.preventDefault();
+        search.value = "";
+        updateQuery();
+      }
+    });
     root.querySelector("[data-gtb-scope-select]")?.addEventListener("change", (e) => {
       const nextScope = e.target.value;
       if (!nextScope) return;
@@ -2261,8 +2381,7 @@ export function mountTaskBoardView({
 
     for (const btn of root.querySelectorAll("[data-gtb-refresh]")) {
       btn.addEventListener("click", () => {
-        state.detailDirty = false;
-        state.detailDraft = null;
+        if (state.detailDirty) captureDetailDraftFromDom();
         state.showMoreMenu = false;
         void loadBoard();
       });
@@ -2348,31 +2467,26 @@ export function mountTaskBoardView({
       }
     });
 
-    root.querySelector("[data-gtb-clear-done]")?.addEventListener("click", async () => {
-      if (!state.scopeId) return;
+    root.querySelector("[data-gtb-clear-done]")?.addEventListener("click", async (event) => {
+      if (!state.scopeId || !selection?.taskIds.length || selection.scopeId !== state.scopeId) return;
+      captureCreateDraftFromDom();
       if (!state.confirmClearDone) {
-        state.confirmClearDone = true;
+        state.confirmClearDone = selection;
         state.confirmDeleteTaskId = null;
         render();
         armConfirmReset();
         return;
       }
-      state.confirmClearDone = false;
+      state.confirmClearDone = null;
+      event.currentTarget.disabled = true;
       try {
-        const res = await invoke("tasks.clearCompleted", { scopeId: state.scopeId });
-        if (state.artifactPreview) {
-          const stillExists = (res.board?.tasks ?? []).some(
-            (item) => item.id === state.artifactPreview.taskId,
-          );
-          if (!stillExists) state.artifactPreview = null;
-        }
-        applyMutationResponse(res);
+        const res = await invoke("tasks.clearCompleted", selection);
+        if (!applyMutationResponse(res)) return;
         render();
         showToast(t("summary.clearedDone", { count: res.removedCount ?? 0 }));
       } catch (error) {
-        state.error = t("error.action", {
-          message: error instanceof Error ? error.message : String(error),
-        });
+        if (disposed || selection.scopeId !== state.scopeId) return;
+        state.error = actionError(error, t);
         render();
       }
     });
@@ -2381,6 +2495,8 @@ export function mountTaskBoardView({
       btn.addEventListener("click", (e) => {
         if (e.target.closest?.("[data-gtb-open-thread]")) return;
         const memberId = btn.getAttribute("data-gtb-member-filter") || "";
+        state.confirmClearDone = null;
+        captureCreateDraftFromDom();
         state.memberFilterId = memberId || null;
         state.selectedTaskId = null;
         state.artifactPreview = null;
@@ -2403,6 +2519,8 @@ export function mountTaskBoardView({
     for (const btn of root.querySelectorAll("[data-gtb-filter]")) {
       btn.addEventListener("click", () => {
         state.filter = btn.getAttribute("data-gtb-filter") || "all";
+        state.confirmClearDone = null;
+        captureCreateDraftFromDom();
         state.selectedTaskId = null;
         state.artifactPreview = null;
         state.detailDraft = null;
@@ -2501,6 +2619,7 @@ export function mountTaskBoardView({
     });
 
     const openRecentMessagesPicker = async ({ forceOpen = false } = {}) => {
+      const request = ++messageSeq;
       captureCreateDraftFromDom();
       if (forceOpen) {
         state.showCreateOptions = true;
@@ -2513,11 +2632,13 @@ export function mountTaskBoardView({
         render();
         try {
           const res = await invoke("room.messages", { roomId: state.room.roomId, limit: 12 });
+          if (disposed || request !== messageSeq) return;
           state.recentMessages = Array.isArray(res?.messages) ? res.messages : [];
         } catch {
+          if (disposed || request !== messageSeq) return;
           state.recentMessages = [];
         } finally {
-          state.recentMessagesLoading = false;
+          if (request === messageSeq) state.recentMessagesLoading = false;
         }
       }
       render();
@@ -2731,12 +2852,12 @@ export function mountTaskBoardView({
           artifacts: state.pickedAttachments.length > 0 ? state.pickedAttachments : undefined,
           actor: "human",
         });
+        if (!applyMutationResponse(res)) return;
         state.showCreateOptions = false;
         state.showRecentMessages = false;
         state.pickedSourceMessageSeq = null;
         state.pickedAttachments = [];
         resetCreateDraft();
-        applyMutationResponse(res);
         render();
         if (res.dispatch?.sent) {
           if (res.dispatch.targetName && res.dispatch.targetMuted) {
@@ -2783,7 +2904,7 @@ export function mountTaskBoardView({
       sel.addEventListener("change", async () => {
         const taskId = sel.getAttribute("data-gtb-card-status");
         const task = state.board.tasks.find((item) => item.id === taskId);
-        if (!taskId || !state.scopeId) return;
+        if (!task || !state.scopeId) return;
         const prevStatus = task?.status ?? null;
         const nextStatus = sel.value;
         sel.disabled = true;
@@ -2791,15 +2912,15 @@ export function mountTaskBoardView({
           const res = await invoke("task.update", {
             scopeId: state.scopeId,
             taskId,
-            patch: { status: nextStatus, actor: "human" },
+            patch: { status: nextStatus, actor: "human", expectedRevision: task.revision },
           });
-          applyMutationResponse(res);
+          if (!applyMutationResponse(res)) return;
           render();
           const undoOpts =
             prevStatus && prevStatus !== nextStatus && task
               ? {
                   actionLabel: t("toast.undo"),
-                  onAction: () => restoreTaskStatus(taskId, task.shortId, prevStatus),
+                  onAction: () => restoreTaskStatus(taskId, task.shortId, prevStatus, res.task.revision),
                 }
               : null;
           if (Array.isArray(res.newlyUnblocked) && res.newlyUnblocked.length > 0) {
@@ -2812,15 +2933,15 @@ export function mountTaskBoardView({
             );
           }
         } catch (error) {
-          state.error = t("error.action", {
-            message: error instanceof Error ? error.message : String(error),
-          });
+          state.error = actionError(error, t);
           render();
         }
       });
     }
 
     root.querySelector("[data-gtb-reset-filters]")?.addEventListener("click", () => {
+      captureCreateDraftFromDom();
+      state.query = "";
       state.filter = "all";
       state.memberFilterId = null;
       lastListScrollTop = 0;
@@ -2837,14 +2958,12 @@ export function mountTaskBoardView({
           const res = await invoke("task.update", {
             scopeId: state.scopeId,
             taskId,
-            patch: { needsHuman: !task.needsHuman, actor: "human" },
+            patch: { needsHuman: !task.needsHuman, actor: "human", expectedRevision: task.revision },
           });
-          applyMutationResponse(res);
+          if (!applyMutationResponse(res)) return;
           render();
         } catch (error) {
-          state.error = t("error.action", {
-            message: error instanceof Error ? error.message : String(error),
-          });
+          state.error = actionError(error, t);
           render();
         }
       });
@@ -2963,7 +3082,7 @@ export function mountTaskBoardView({
           locale: state.locale,
         });
         if (res?.board) {
-          applyMutationResponse(res);
+          if (!applyMutationResponse(res)) return;
           if (state.selectedTaskId === taskId && res.task && !state.detailDirty) {
             initDetailDraft(res.task);
           }
@@ -3038,23 +3157,21 @@ export function mountTaskBoardView({
           const res = await invoke("task.update", {
             scopeId: state.scopeId,
             taskId,
-            patch: { status: "in_progress", actor: "human" },
+            patch: { status: "in_progress", actor: "human", expectedRevision: task.revision },
           });
-          applyMutationResponse(res);
+          if (!applyMutationResponse(res)) return;
           render();
           showToast(
             t("queue.claimedToast", { shortId: task.shortId }),
             prevStatus && prevStatus !== "in_progress"
               ? {
                   actionLabel: t("toast.undo"),
-                  onAction: () => restoreTaskStatus(taskId, task.shortId, prevStatus),
+                  onAction: () => restoreTaskStatus(taskId, task.shortId, prevStatus, res.task.revision),
                 }
               : null,
           );
         } catch (error) {
-          state.error = t("error.action", {
-            message: error instanceof Error ? error.message : String(error),
-          });
+          state.error = actionError(error, t);
           render();
         }
       });
@@ -3090,9 +3207,9 @@ export function mountTaskBoardView({
           const res = await invoke("task.update", {
             scopeId: state.scopeId,
             taskId,
-            patch: { assignee: val || null, actor: "human" },
+            patch: { assignee: val || null, actor: "human", expectedRevision: task.revision },
           });
-          applyMutationResponse(res);
+          if (!applyMutationResponse(res)) return;
           render();
           if (res.task?.assignee) {
             showToast(t("queue.reassignedToast", { shortId: task.shortId, target: res.task.assignee }));
@@ -3100,9 +3217,7 @@ export function mountTaskBoardView({
             showToast(t("queue.unassignedToast", { shortId: task.shortId }));
           }
         } catch (error) {
-          state.error = t("error.action", {
-            message: error instanceof Error ? error.message : String(error),
-          });
+          state.error = actionError(error, t);
           render();
         }
       });
@@ -3120,7 +3235,7 @@ export function mountTaskBoardView({
             locale: state.locale,
           });
           if (res?.board) {
-            applyMutationResponse(res);
+            if (!applyMutationResponse(res)) return;
             render();
           } else {
             btn.disabled = false;
@@ -3201,13 +3316,14 @@ export function mountTaskBoardView({
     for (const btn of root.querySelectorAll("[data-gtb-delete]")) {
       btn.addEventListener("click", async () => {
         const taskId = btn.getAttribute("data-gtb-delete");
-        if (!taskId || !state.scopeId) return;
+        const task = state.board.tasks.find((item) => item.id === taskId);
+        if (!task || !state.scopeId) return;
         if (state.confirmDeleteTaskId !== taskId) {
           if (state.selectedTaskId) {
             captureDetailDraftFromDom();
           }
           state.confirmDeleteTaskId = taskId;
-          state.confirmClearDone = false;
+          state.confirmClearDone = null;
           render();
           armConfirmReset();
           return;
@@ -3217,7 +3333,9 @@ export function mountTaskBoardView({
           const res = await invoke("task.delete", {
             scopeId: state.scopeId,
             taskId,
+            expectedRevision: state.detailDraft?.taskId === taskId ? state.detailDraft.revision : task.revision,
           });
+          if (!applyMutationResponse(res)) return;
           if (state.selectedTaskId === taskId) {
             state.selectedTaskId = null;
             state.detailDraft = null;
@@ -3226,12 +3344,9 @@ export function mountTaskBoardView({
           if (state.artifactPreview?.taskId === taskId) {
             state.artifactPreview = null;
           }
-          applyMutationResponse(res);
           render();
         } catch (error) {
-          state.error = t("error.action", {
-            message: error instanceof Error ? error.message : String(error),
-          });
+          state.error = actionError(error, t);
           render();
         }
       });
@@ -3260,38 +3375,35 @@ export function mountTaskBoardView({
         const raw = btn.getAttribute("data-gtb-import-att");
         const task = state.board.tasks.find((item) => item.id === state.selectedTaskId);
         if (!raw || !task || !state.scopeId) return;
-        captureDetailDraftFromDom();
-        try {
-          const res = await invoke("task.update", {
-            scopeId: state.scopeId,
-            taskId: task.id,
-            patch: { addArtifacts: [raw], actor: "human" },
-          });
-          applyMutationResponse(res);
-          render();
-        } catch (error) {
-          state.error = t("error.action", {
-            message: error instanceof Error ? error.message : String(error),
-          });
-          render();
-        }
+        await updateArtifacts(task, { addArtifacts: [raw] });
       });
     }
 
+    root.querySelector("[data-gtb-copy-draft]")?.addEventListener("click", async () => {
+      captureDetailDraftFromDom();
+      const { title, status, priority, assignee, needsHuman, blockedByItems, progressNote, detail } = state.detailDraft;
+      const text = JSON.stringify({ title, status, priority, assignee, needsHuman, blockedBy: parseBlockedByRows(blockedByItems), progressNote, detail }, null, 2);
+      showToast(t(await copyToClipboard(text) ? "header.copied" : "header.copyFailed"));
+    });
+    root.querySelector("[data-gtb-discard-draft]")?.addEventListener("click", () => {
+      void loadBoard({ discardDraft: true });
+    });
+
     const detailForm = root.querySelector("[data-gtb-detail-form]");
     if (detailForm) {
-      detailForm.addEventListener("input", () => {
+      const markEdited = () => {
         state.detailDirty = true;
-      });
-      detailForm.addEventListener("change", () => {
-        state.detailDirty = true;
-      });
+        captureDetailDraftFromDom();
+      };
+      detailForm.addEventListener("input", markEdited);
+      detailForm.addEventListener("change", markEdited);
       detailForm.addEventListener("submit", async (e) => {
         e.preventDefault();
         const task = state.board.tasks.find((item) => item.id === state.selectedTaskId);
         if (!task || !state.scopeId) return;
         captureDetailDraftFromDom();
         const draft = state.detailDraft;
+        if (!draft || draft.saving || draft.conflict) return;
         const title = (draft?.title ?? task.title).trim() || task.title;
         const status = draft?.status ?? task.status;
         const priority = draft?.priority ?? task.priority ?? "normal";
@@ -3301,12 +3413,18 @@ export function mountTaskBoardView({
         const progressNote = draft?.progressNote ?? "";
         const detail = draft?.detail ?? "";
         const saveBtn = root.querySelector("[data-gtb-detail-save]");
-        if (saveBtn) saveBtn.textContent = t("detail.saving");
+        draft.saving = true;
+        if (saveBtn) {
+          saveBtn.disabled = true;
+          saveBtn.textContent = t("detail.saving");
+        }
+        detailForm.inert = true;
         try {
           const res = await invoke("task.update", {
             scopeId: state.scopeId,
             taskId: task.id,
             patch: {
+              expectedRevision: draft.revision,
               title,
               status,
               priority,
@@ -3318,8 +3436,13 @@ export function mountTaskBoardView({
               actor: "human",
             },
           });
+          draft.saving = false;
+          if (state.detailDraft !== draft) return;
+          if (!applyMutationResponse(res)) {
+            handleDetailError(new Error("TASK_CONFLICT:"), draft);
+            return;
+          }
           state.detailDirty = false;
-          applyMutationResponse(res);
           initDetailDraft(res.task);
           render();
           if (Array.isArray(res.newlyUnblocked) && res.newlyUnblocked.length > 0) {
@@ -3329,10 +3452,8 @@ export function mountTaskBoardView({
             showToast(t("detail.saved"));
           }
         } catch (error) {
-          state.error = t("error.action", {
-            message: error instanceof Error ? error.message : String(error),
-          });
-          render();
+          draft.saving = false;
+          handleDetailError(error, draft);
         }
       });
     }
@@ -3343,21 +3464,7 @@ export function mountTaskBoardView({
       const input = root.querySelector("[data-gtb-artifact-input]");
       const raw = input?.value.trim() ?? "";
       if (!task || !raw || !state.scopeId) return;
-      captureDetailDraftFromDom();
-      try {
-        const res = await invoke("task.update", {
-          scopeId: state.scopeId,
-          taskId: task.id,
-          patch: { addArtifacts: [raw], actor: "human" },
-        });
-        applyMutationResponse(res);
-        render();
-      } catch (error) {
-        state.error = t("error.action", {
-          message: error instanceof Error ? error.message : String(error),
-        });
-        render();
-      }
+      await updateArtifacts(task, { addArtifacts: [raw] });
     });
 
     for (const btn of root.querySelectorAll("[data-gtb-copy-path]")) {
@@ -3373,21 +3480,7 @@ export function mountTaskBoardView({
         const p = btn.getAttribute("data-gtb-remove-artifact") ?? "";
         const task = state.board.tasks.find((item) => item.id === state.selectedTaskId);
         if (!task || !p || !state.scopeId) return;
-        captureDetailDraftFromDom();
-        try {
-          const res = await invoke("task.update", {
-            scopeId: state.scopeId,
-            taskId: task.id,
-            patch: { removeArtifactPaths: [p], actor: "human" },
-          });
-          applyMutationResponse(res);
-          render();
-        } catch (error) {
-          state.error = t("error.action", {
-            message: error instanceof Error ? error.message : String(error),
-          });
-          render();
-        }
+        await updateArtifacts(task, { removeArtifactPaths: [p] });
       });
     }
   }
@@ -3535,6 +3628,7 @@ export function mountTaskBoardView({
         }
         // Switched to a genuinely different group room or thread: follow automatically.
         state.manualScopeOverride = false;
+        state.scopeId = resolvedScope;
         state.memberFilterId = null;
         state.selectedTaskId = null;
         state.artifactPreview = null;

@@ -1,0 +1,137 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { TaskBoardStore, summarizeBoardCounts } from "../backend/store.mjs";
+import { mountTaskBoardView } from "../shared/board-view.mjs";
+
+function createRoot() {
+  const elements = [];
+  const root = {
+    set innerHTML(html) {
+      elements.length = 0;
+      for (const [tag] of html.matchAll(/<[^>]+\bdata-gtb-[^>]+>/gu)) {
+        const attributes = new Map([...tag.matchAll(/([\w-]+)(?:="([^"]*)")?/gu)].map(([, key, value]) => [key, value ?? ""]));
+        const events = new Map();
+        elements.push({
+          value: attributes.get("value") ?? "",
+          hidden: attributes.has("hidden"),
+          classList: { toggle() {}, remove() {} },
+          getAttribute: (name) => attributes.get(name),
+          querySelector: (selector) => root.querySelector(selector),
+          addEventListener: (name, listener) => events.set(name, listener),
+          trigger(name, extra = {}) {
+            return events.get(name)({ currentTarget: this, target: this, preventDefault() {}, ...extra });
+          },
+        });
+      }
+    },
+    querySelectorAll(selector) {
+      const attribute = /^\[([\w-]+)\]$/u.exec(selector)?.[1];
+      return elements.filter((element) => element.getAttribute(attribute) !== undefined);
+    },
+    querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; },
+    replaceChildren() { elements.length = 0; },
+  };
+  return root;
+}
+
+async function mountBoard(context, compact) {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "board-view-"));
+  const store = new TaskBoardStore(directory);
+  const first = await store.createTask("team", { title: "验收", status: "done", assignee: "Lin", assigneeMemberId: "one" });
+  const second = await store.createTask("team", { title: "报告", status: "done", assignee: "Lin", assigneeMemberId: "two" });
+  const members = [
+    { memberId: "one", displayName: "Lin", handle: "lin", status: "active" },
+    { memberId: "two", displayName: "Lin", handle: "chen", status: "active" },
+  ];
+  const root = createRoot();
+  const calls = [];
+  const previousDocument = globalThis.document;
+  globalThis.document = new EventTarget();
+  let ready;
+  const nextRender = () => new Promise((resolve) => { ready = resolve; });
+  const loaded = nextRender();
+  const view = mountTaskBoardView({
+    root, compact, initialScopeId: "team", getLocale: () => "zh-CN", onTitleChange: () => ready(),
+    async invoke(method, params) {
+      calls.push({ method, params });
+      const { scopeId } = params;
+      let result;
+      if (method === "context.resolve") result = { board: await store.getBoard(scopeId) };
+      else if (method === "tasks.clearCompleted") result = await store.clearCompleted(scopeId, params);
+      else if (method === "task.update") result = await store.updateTask(scopeId, params.taskId, params.patch);
+      else throw new Error(`Unexpected call ${method}`);
+      return { ...result, scopeId, mode: "group", room: { roomId: scopeId, members }, counts: summarizeBoardCounts(result.board.tasks) };
+    },
+  });
+  context.after(async () => {
+    view.dispose();
+    globalThis.document = previousDocument;
+    await rm(directory, { recursive: true, force: true });
+  });
+  await loaded;
+  const get = (name) => root.querySelector(`[data-gtb-${name}]`);
+  return { first: first.task, second: second.task, store, get, calls, view, root, nextRender };
+}
+
+test("sidebar filters in place, cancels stale confirmations, then clears only the matching tasks", async (context) => {
+  const { get, root, calls, store, second } = await mountBoard(context, true);
+  const search = get("search");
+  search.value = "验收";
+  search.trigger("input", { isComposing: true });
+  assert.equal(get("match-count").textContent, "2 / 2 项");
+  search.trigger("compositionend");
+  assert.equal(get("search"), search);
+  assert.equal(get("match-count").textContent, "1 / 2 项");
+  assert.deepEqual(root.querySelectorAll("[data-gtb-task-id]").map((card) => card.hidden), [false, true]);
+  await get("clear-done").trigger("click");
+  get("search").value = "@chen";
+  get("search").trigger("input");
+  await get("clear-done").trigger("click");
+  assert.equal(calls.length, 1);
+  await get("clear-done").trigger("click");
+  assert.deepEqual(calls.at(-1).params.taskIds, [second.id]);
+  assert.equal(calls.at(-1).params.expectedBoardVersion, 2);
+  assert.equal((await store.getBoard("team")).tasks[0].title, "验收");
+  assert.equal(get("empty").hidden, false);
+  get("search").trigger("keydown", { key: "Escape" });
+  assert.equal(get("empty").hidden, true);
+});
+
+test("full board keeps an edited draft when a teammate saves first and reloads only on request", async (context) => {
+  const { get, store, first, calls, nextRender } = await mountBoard(context, false);
+  get("open-detail").trigger("click");
+  get("detail-title").value = "本地草稿";
+  get("detail-form").trigger("input");
+  await store.updateTask("team", first.id, { title: "远端更新" });
+  await get("detail-form").trigger("submit");
+  assert.equal(calls.at(-1).params.patch.expectedRevision, first.revision);
+  assert.equal(get("detail-title").value, "本地草稿");
+  assert.ok(get("copy-draft"));
+  assert.equal((await store.getTask("team", first.id)).task.title, "远端更新");
+  const reloaded = nextRender();
+  get("discard-draft").trigger("click");
+  await reloaded;
+  assert.equal(get("detail-title").value, "远端更新");
+  assert.equal(get("copy-draft"), null);
+});
+
+test("same-name members filter by ID, and changing rooms resets the pending deletion and query", async (context) => {
+  const { root, get, first, store, view, nextRender, calls } = await mountBoard(context, true);
+  const member = root.querySelectorAll("[data-gtb-member-filter]").find((button) => button.getAttribute("data-gtb-member-filter") === "one");
+  member.trigger("click");
+  assert.deepEqual(root.querySelectorAll("[data-gtb-task-id]").map((card) => card.getAttribute("data-gtb-task-id")), [first.id]);
+  get("search").value = "#1";
+  get("search").trigger("input");
+  await get("clear-done").trigger("click");
+  await store.createTask("other", { title: "Another board", status: "done" });
+  const switched = nextRender();
+  view.setScope("other");
+  await switched;
+  assert.equal(get("search").value, "");
+  assert.equal(get("match-count").textContent, "1 / 1 项");
+  await get("clear-done").trigger("click");
+  assert.deepEqual(calls.map((call) => call.method), ["context.resolve", "context.resolve"]);
+});
