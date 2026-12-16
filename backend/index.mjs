@@ -9,6 +9,7 @@ import {
 import { HostGroupBridge } from "./host-bridge.mjs";
 import { getMcpToolDefinitions, McpTaskServer } from "./mcp-server.mjs";
 import {
+  extractRoomIdFromRef,
   findGroupRoomBySessionRef,
   formatMemberLabel,
   getGroupRoom,
@@ -338,6 +339,7 @@ export async function activate(ctx) {
         scopeId: found.room.roomId,
         roomId: found.room.roomId,
         memberId: found.member?.memberId ?? null,
+        matchedFormerThread: Boolean(found.matchedFormerThread),
       });
     }
     return toJsonSafe({
@@ -351,7 +353,10 @@ export async function activate(ctx) {
   ctx.handle("context.resolve", async (rawParams) => {
     const params = rawParams && typeof rawParams === "object" ? rawParams : {};
     const sessionId = typeof params.sessionId === "string" ? params.sessionId.trim() : "";
-    const explicitScopeId = typeof params.scopeId === "string" ? params.scopeId.trim() : "";
+    const rawExplicitScopeId = typeof params.scopeId === "string" ? params.scopeId.trim() : "";
+    const explicitScopeId = rawExplicitScopeId
+      ? extractRoomIdFromRef(rawExplicitScopeId) ?? rawExplicitScopeId
+      : "";
     if (typeof params.locale === "string" && params.locale.trim()) {
       lastUiLocale = params.locale.trim();
     }

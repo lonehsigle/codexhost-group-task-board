@@ -47,6 +47,8 @@ export function activate(api) {
       ? (threadId) => api.navigate.openThread(threadId)
       : null;
 
+  const mountedViews = new Set();
+
   // Keep backend MCP server in sync when users change settings in the extension detail modal.
   // Use `settings.sync` (read-only / no writeSettings) and deduplicate identical payloads so
   // `storage.onChange` can never trigger a `writeSettings -> extensions-changed` feedback loop.
@@ -62,6 +64,12 @@ export function activate(api) {
     lastSyncedSettingsJson = normalized;
     syncingSettings = true;
     void invoke("settings.sync", nextValues)
+      .then(() => {
+        if (api.signal.aborted) return;
+        for (const view of mountedViews) {
+          view.refresh({ silent: true });
+        }
+      })
       .catch(() => {
         if (lastSyncedSettingsJson === normalized) {
           lastSyncedSettingsJson = null;
@@ -80,6 +88,37 @@ export function activate(api) {
     flushSettingsSync();
   });
   api.track(stopStorage);
+
+  // Subscribe to CodexHost v0.47.1+ real-time group metadata pushes (`api.threads.watchGroups`).
+  // Gracefully skipped on older hosts where `watchGroups` is unavailable.
+  if (api.threads && typeof api.threads.watchGroups === "function") {
+    let sawInitialGroupsPush = false;
+    let groupsRefreshTimer = null;
+    const stopWatchGroups = api.threads.watchGroups(() => {
+      if (api.signal.aborted) return;
+      if (!sawInitialGroupsPush) {
+        sawInitialGroupsPush = true;
+        return;
+      }
+      if (groupsRefreshTimer !== null) clearTimeout(groupsRefreshTimer);
+      groupsRefreshTimer = setTimeout(() => {
+        groupsRefreshTimer = null;
+        if (api.signal.aborted) return;
+        for (const view of mountedViews) {
+          view.refresh({ silent: true });
+        }
+      }, 120);
+    });
+    api.track(() => {
+      if (groupsRefreshTimer !== null) {
+        clearTimeout(groupsRefreshTimer);
+        groupsRefreshTimer = null;
+      }
+      if (typeof stopWatchGroups === "function") {
+        stopWatchGroups();
+      }
+    });
+  }
 
   if (api.rightSidebar && typeof api.rightSidebar.registerTab === "function") {
     const disposeTab = api.rightSidebar.registerTab({
@@ -110,13 +149,30 @@ export function activate(api) {
           return typeof candidate === "string" && candidate.trim() ? candidate.trim() : null;
         };
 
+        const parseTabParams = (rawParams) => {
+          if (!rawParams || typeof rawParams !== "object") {
+            return { scopeId: null, taskId: null };
+          }
+          const rawScope = rawParams.scopeId ?? rawParams.roomId ?? rawParams.groupId ?? "";
+          const rawTask = rawParams.taskId ?? rawParams.task ?? "";
+          const scopeId = typeof rawScope === "string" && rawScope.trim() ? rawScope.trim() : null;
+          const taskId =
+            (typeof rawTask === "string" && rawTask.trim()) ||
+            (Number.isInteger(rawTask) && rawTask > 0 ? String(rawTask) : null);
+          return { scopeId, taskId };
+        };
+
+        const initialParams = parseTabParams(context.params);
+
         const view = mountTaskBoardView({
           root: host,
           invoke,
           getLocale: () => detectContainerLocale(container),
           signal: context.signal,
           compact: true,
+          initialScopeId: initialParams.scopeId,
           initialSessionId: resolveSessionRef(context.roomId || context.groupId || context.sessionId),
+          initialTaskId: initialParams.taskId,
           allowScopeSwitch: true,
           onNavigateThread: openThread,
           onTitleChange: ({ counts, locale }) => {
@@ -131,23 +187,45 @@ export function activate(api) {
             }
           },
         });
+        mountedViews.add(view);
 
-        const stopSession = context.onSessionChange((nextSession) => {
-          const ref = resolveSessionRef(nextSession);
-          if (ref) {
-            void view.setSession(ref);
-          }
-        });
+        const stopSession =
+          typeof context.onSessionChange === "function"
+            ? context.onSessionChange((nextSession) => {
+                const ref = resolveSessionRef(nextSession);
+                if (ref) {
+                  void view.setSession(ref);
+                }
+              })
+            : () => {};
 
-        const langSource = container.closest?.("[lang]") ?? document.documentElement;
+        const stopParams =
+          typeof context.onParamsChange === "function"
+            ? context.onParamsChange((nextParams) => {
+                const parsed = parseTabParams(nextParams);
+                if (parsed.scopeId) {
+                  view.setScope(parsed.scopeId, parsed.taskId ? { taskId: parsed.taskId } : null);
+                } else if (parsed.taskId) {
+                  view.selectTask(parsed.taskId);
+                }
+              })
+            : () => {};
+
+        const langSources = new Set([document.documentElement]);
+        const closestLang = container.closest?.("[lang]");
+        if (closestLang) langSources.add(closestLang);
         const langObserver = new MutationObserver(() => {
           view.setLocale(detectContainerLocale(container));
         });
-        langObserver.observe(langSource, { attributes: true, attributeFilter: ["lang"] });
+        for (const source of langSources) {
+          langObserver.observe(source, { attributes: true, attributeFilter: ["lang"] });
+        }
 
         return () => {
+          mountedViews.delete(view);
           langObserver.disconnect();
           stopSession();
+          stopParams();
           view.dispose();
           if (typeof context.setTitle === "function") {
             context.setTitle(null);

@@ -27,6 +27,7 @@ export function listIdleCandidates(room, excludeMemberId = null) {
     .filter(
       (m) =>
         m.status === "active" &&
+        !m.isRemote &&
         (m.runtimeState ?? "idle") === "idle" &&
         m.memberId !== excludeMemberId,
     )
@@ -265,6 +266,7 @@ export class GroupTaskDispatcher {
   #sweeping = false;
   #disposed = false;
   #memberIdleSince = new Map();
+  #memberLastThreadId = new Map();
   #memberLastAutoDispatchAt = new Map();
   #taskFailureBackoffUntil = new Map();
 
@@ -306,6 +308,7 @@ export class GroupTaskDispatcher {
       this.#timer = null;
     }
     this.#memberIdleSince.clear();
+    this.#memberLastThreadId.clear();
     this.#memberLastAutoDispatchAt.clear();
     this.#taskFailureBackoffUntil.clear();
   }
@@ -580,9 +583,15 @@ export class GroupTaskDispatcher {
         const room = await this.#bridge.enrichRoom(rawRoom, runtimeMap);
         if (!room) continue;
 
-        // Track idle transition timestamps for every active member in this room
+        // Track idle transition timestamps for every active member in this room.
+        // Reset idle stability window if the member's threadId changed (e.g. groups/member/reset or rebind).
         for (const m of room.members) {
           if (m.status === "removed") continue;
+          const prevThreadId = this.#memberLastThreadId.get(m.memberId);
+          if (prevThreadId && prevThreadId !== m.threadId) {
+            this.#memberIdleSince.delete(m.memberId);
+          }
+          this.#memberLastThreadId.set(m.memberId, m.threadId);
           const rt = m.runtimeState ?? "idle";
           if (rt === "running" || rt === "waiting") {
             this.#memberIdleSince.delete(m.memberId);

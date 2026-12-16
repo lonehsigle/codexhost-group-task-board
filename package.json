@@ -1,6 +1,6 @@
 {
   "name": "codexhost-group-task-board",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "license": "LGPL-3.0-only",
   "private": true,
   "type": "module",

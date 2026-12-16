@@ -22,12 +22,21 @@ function cleanJson(value) {
   return value;
 }
 
+function normalizeColorScheme(raw) {
+  if (raw === "dark" || raw === "light") return raw;
+  return null;
+}
+
 export async function mount(root, api) {
   const invoke = (method, params) =>
     api.backend.invoke(method, params === undefined ? undefined : cleanJson(params));
 
+  const hostTarget =
+    typeof api.hostTarget === "string" && api.hostTarget.trim() ? api.hostTarget.trim() : "";
+
   const state = {
     locale: api.locale || "en",
+    colorScheme: normalizeColorScheme(api.colorScheme),
     selectedNav: "needsHuman", // "needsHuman" | "active" | roomId
     showMcpPanel: true,
     snippetTab: "codex", // codex | claude | json | stdio | memoryRule
@@ -35,6 +44,38 @@ export async function mount(root, api) {
     error: null,
     toast: null,
   };
+
+  function syncHostAttributes() {
+    const scheme = state.colorScheme;
+    const hostEl = root && typeof root === "object" && root.host ? root.host : root;
+    if (hostEl && typeof hostEl.setAttribute === "function") {
+      if (scheme) {
+        hostEl.setAttribute("data-color-scheme", scheme);
+        if (hostEl.style) hostEl.style.colorScheme = scheme;
+      } else {
+        hostEl.removeAttribute("data-color-scheme");
+        if (hostEl.style) hostEl.style.colorScheme = "";
+      }
+      if (hostTarget) {
+        hostEl.setAttribute("data-host-target", hostTarget);
+      }
+    }
+    const wrap = root.querySelector?.(".gtbp-wrap");
+    if (wrap) {
+      if (scheme) {
+        wrap.setAttribute("data-color-scheme", scheme);
+        wrap.style.colorScheme = scheme;
+      } else {
+        wrap.removeAttribute("data-color-scheme");
+        wrap.style.colorScheme = "";
+      }
+      if (hostTarget) {
+        wrap.setAttribute("data-host-target", hostTarget);
+      }
+    }
+  }
+
+  syncHostAttributes();
 
   let boardController = null;
   let toastTimer = null;
@@ -615,8 +656,11 @@ export async function mount(root, api) {
               })
             : "";
 
+    const schemeAttr = state.colorScheme ? ` data-color-scheme="${escapeHtml(state.colorScheme)}"` : "";
+    const hostTargetAttr = hostTarget ? ` data-host-target="${escapeHtml(hostTarget)}"` : "";
+
     root.innerHTML = `
-      <div class="gtbp-wrap">
+      <div class="gtbp-wrap"${schemeAttr}${hostTargetAttr}>
         <header class="gtbp-top">
           <div>
             <h1 class="gtbp-title">${escapeHtml(t("page.title"))}</h1>
@@ -799,6 +843,7 @@ export async function mount(root, api) {
       if (nextContent) nextContent.scrollTop = prevContentScrollTop;
     }
     lastRenderedNav = state.selectedNav;
+    syncHostAttributes();
 
     // Mount reusable board view for selected room
     if (
@@ -827,11 +872,24 @@ export async function mount(root, api) {
     }
   }
 
-  const stopLocale = api.onLocaleChange((nextLocale) => {
-    state.locale = nextLocale;
-    boardController?.setLocale(nextLocale);
-    render();
-  });
+  const stopLocale =
+    typeof api.onLocaleChange === "function"
+      ? api.onLocaleChange((nextLocale) => {
+          state.locale = nextLocale;
+          boardController?.setLocale(nextLocale);
+          render();
+        })
+      : () => {};
+
+  const stopColorScheme =
+    typeof api.onColorSchemeChange === "function"
+      ? api.onColorSchemeChange((nextScheme) => {
+          const normalized = normalizeColorScheme(nextScheme);
+          if (normalized === state.colorScheme) return;
+          state.colorScheme = normalized;
+          syncHostAttributes();
+        })
+      : () => {};
 
   let syncingSettings = false;
   let lastSyncedSettingsJson = null;
@@ -891,6 +949,7 @@ export async function mount(root, api) {
     disposed = true;
     if (toastTimer) clearTimeout(toastTimer);
     stopLocale();
+    stopColorScheme();
     stopStorage();
     boardController?.dispose();
     root.replaceChildren();

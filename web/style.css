@@ -77,6 +77,12 @@
 }
 
 /* Explicit dark mode hooks */
+html[data-color-scheme="dark"] .gtb-rightbar-root,
+html[data-color-scheme="dark"] .gtb-shell,
+body[data-color-scheme="dark"] .gtb-rightbar-root,
+body[data-color-scheme="dark"] .gtb-shell,
+[data-color-scheme="dark"] .gtb-rightbar-root,
+[data-color-scheme="dark"] .gtb-shell,
 html[data-theme="dark"] .gtb-rightbar-root,
 html[data-theme="dark"] .gtb-shell,
 body[data-theme="dark"] .gtb-rightbar-root,
@@ -143,8 +149,8 @@ body[data-theme="dark"] .gtb-shell,
 }
 
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) .gtb-rightbar-root,
-  :root:not([data-theme="light"]) .gtb-shell {
+  :root:not([data-theme="light"]):not([data-color-scheme="light"]) .gtb-rightbar-root,
+  :root:not([data-theme="light"]):not([data-color-scheme="light"]) .gtb-shell {
     --gtb-bg: var(--cx-page-bg, #0f172a);
     --gtb-surface: rgba(248, 250, 252, 0.04);
     --gtb-surface-hover: rgba(248, 250, 252, 0.075);
@@ -196,8 +202,17 @@ body[data-theme="dark"] .gtb-shell,
     --gtb-purple-dot: #a78bfa;
 
     --gtb-neutral-dot: #64748b;
+    --gtb-seg-active-bg: rgba(248, 250, 252, 0.13);
     --gtb-shadow-menu: 0 10px 28px rgba(0, 0, 0, 0.42), 0 1px 2px rgba(0, 0, 0, 0.28);
+    color-scheme: dark;
   }
+}
+
+.gtb-rightbar-root input,
+.gtb-rightbar-root textarea,
+.gtb-rightbar-root select,
+.gtb-rightbar-root button {
+  color-scheme: inherit;
 }
 
 /* Base root & shell */

@@ -7,6 +7,8 @@ const messageQueryCache = new Map();
 
 export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 export const GROUP_MEMORY_DEFAULT_MAX_BYTES = 4_096;
+export const GROUP_MEMORY_MAX_LIMIT_BYTES = 256 * 1024;
+export const MAX_FORMER_THREAD_IDS = 32;
 export const GROUP_MEMORY_PROTOCOL_START = "<!-- group-task-board:start -->";
 export const GROUP_MEMORY_PROTOCOL_END = "<!-- group-task-board:end -->";
 
@@ -104,8 +106,20 @@ function normalizeMember(raw, roomLastSeq, leaderMemberId) {
   const rawHandle = typeof raw.handle === "string" ? raw.handle.trim() : "";
   const rawDisplay = typeof raw.displayName === "string" ? raw.displayName.trim() : "";
   const handle = rawHandle || rawDisplay;
-  const threadId = typeof raw.threadId === "string" ? raw.threadId.trim() : "";
+  const threadId = normalizeThreadId(raw.threadId);
   if (!memberId || !handle || !threadId) return null;
+  const formerThreadIds = [];
+  if (Array.isArray(raw.formerThreadIds)) {
+    const seen = new Set([threadId]);
+    for (const item of raw.formerThreadIds) {
+      const normalized = normalizeThreadId(item);
+      if (!normalized || seen.has(normalized)) continue;
+      seen.add(normalized);
+      formerThreadIds.push(normalized);
+      if (formerThreadIds.length >= MAX_FORMER_THREAD_IDS) break;
+    }
+  }
+  const isRemote = Boolean(raw.hostId || raw.remote);
   const displayName = rawDisplay || handle;
   const status =
     raw.status === "muted" || raw.status === "removed" ? raw.status : "active";
@@ -147,6 +161,8 @@ function normalizeMember(raw, roomLastSeq, leaderMemberId) {
     handle,
     displayName,
     threadId,
+    formerThreadIds,
+    isRemote,
     harnessId: typeof raw.harnessId === "string" && raw.harnessId.trim() ? raw.harnessId.trim() : null,
     status,
     note,
@@ -233,8 +249,13 @@ function normalizeRoom(raw, expectedId) {
         ? raw.lastSpeakerMemberId.trim()
         : null,
     rosterVersion: Number.isInteger(raw.rosterVersion) && raw.rosterVersion >= 0 ? raw.rosterVersion : 0,
+    formerSeatHistoryVersion:
+      Number.isInteger(raw.formerSeatHistoryVersion) && raw.formerSeatHistoryVersion >= 0
+        ? raw.formerSeatHistoryVersion
+        : 0,
     memoryVersion: Number.isInteger(raw.memoryVersion) && raw.memoryVersion >= 0 ? raw.memoryVersion : 0,
     memoryMaxBytes,
+    isRemote: Boolean(raw.remote),
     members,
   };
 }
@@ -289,7 +310,7 @@ export async function listGroupRooms(hostDataDir) {
       }),
     );
     for (const room of rooms) {
-      if (room && !byId.has(room.roomId)) byId.set(room.roomId, room);
+      if (room && !room.isRemote && !byId.has(room.roomId)) byId.set(room.roomId, room);
     }
   }
 
@@ -306,7 +327,9 @@ export async function getGroupRoom(hostDataDir, roomId) {
   const found = await findExistingGroupFile(hostDataDir, `${target}.json`);
   if (!found) return null;
   try {
-    return normalizeRoom(JSON.parse(found.text), target);
+    const room = normalizeRoom(JSON.parse(found.text), target);
+    if (!room || room.isRemote) return null;
+    return room;
   } catch {
     return null;
   }
@@ -329,27 +352,52 @@ export function extractRoomIdFromRef(rawRef) {
   return null;
 }
 
-/** Find the Group Chat room (and member entry) owning a given native Thread / Session ID. */
+/**
+ * Find the Group Chat room (and member entry) owning a given native Thread / Session ID.
+ * Respects CodexHost v0.40+ member session resets/rebinds (`formerThreadIds`) and skips
+ * remote-mirrored rooms & remote Peer members to prevent cross-host threadId collisions.
+ * Priority: active current threadId -> active formerThreadIds -> removed current threadId -> removed formerThreadIds.
+ */
 export async function findGroupRoomByThreadId(hostDataDir, rawThreadId) {
   const target = normalizeThreadId(rawThreadId);
   if (!target) return null;
   const rooms = await listGroupRooms(hostDataDir);
-  let fallback = null;
+  let activeFormerMatch = null;
+  let removedCurrentMatch = null;
+  let removedFormerMatch = null;
   for (const room of rooms) {
-    const member = room.members.find((m) => m.threadId === target);
-    if (!member) continue;
-    if (member.status !== "removed") {
-      return { room, member };
+    if (room.isRemote) continue;
+    for (const member of room.members) {
+      if (member.isRemote) continue;
+      const isCurrent = member.threadId === target;
+      const isFormer =
+        !isCurrent &&
+        Array.isArray(member.formerThreadIds) &&
+        member.formerThreadIds.includes(target);
+      if (!isCurrent && !isFormer) continue;
+      if (member.status !== "removed") {
+        if (isCurrent) {
+          return { room, member, matchedFormerThread: false };
+        }
+        if (!activeFormerMatch) {
+          activeFormerMatch = { room, member, matchedFormerThread: true };
+        }
+      } else if (isCurrent) {
+        if (!removedCurrentMatch) {
+          removedCurrentMatch = { room, member, matchedFormerThread: false };
+        }
+      } else if (!removedFormerMatch) {
+        removedFormerMatch = { room, member, matchedFormerThread: true };
+      }
     }
-    if (!fallback) fallback = { room, member };
   }
-  return fallback;
+  return activeFormerMatch ?? removedCurrentMatch ?? removedFormerMatch;
 }
 
 /**
  * Resolve a sidebar/host session reference to a Group Chat room.
  * Handles direct room UUIDs (`<roomId>`, `group:<roomId>`, `group-room:<roomId>`, `codex://groups/<roomId>`)
- * as well as member thread IDs (`<threadId>`, `codex://threads/<threadId>`).
+ * as well as member thread IDs (`<threadId>`, `codex://threads/<threadId>`, including `formerThreadIds`).
  */
 export async function findGroupRoomBySessionRef(hostDataDir, rawSessionRef) {
   if (typeof rawSessionRef !== "string" || !rawSessionRef.trim()) return null;
@@ -357,12 +405,17 @@ export async function findGroupRoomBySessionRef(hostDataDir, rawSessionRef) {
   if (directRoomId) {
     const directRoom = await getGroupRoom(hostDataDir, directRoomId);
     if (directRoom) {
-      return { room: directRoom, member: null, matchedBy: "roomId" };
+      return { room: directRoom, member: null, matchedBy: "roomId", matchedFormerThread: false };
     }
   }
   const byThread = await findGroupRoomByThreadId(hostDataDir, rawSessionRef);
   if (byThread) {
-    return { room: byThread.room, member: byThread.member, matchedBy: "threadId" };
+    return {
+      room: byThread.room,
+      member: byThread.member,
+      matchedBy: "threadId",
+      matchedFormerThread: Boolean(byThread.matchedFormerThread),
+    };
   }
   return null;
 }
@@ -461,29 +514,37 @@ export async function resolveGroupRoomRef(hostDataDir, input = {}) {
         : "";
   const rawCwd = typeof input.cwd === "string" ? input.cwd.trim() : "";
 
-  const finishWithRoom = (room, matchedBy, memberOverride = null) => {
+  const finishWithRoom = (room, matchedBy, memberOverride = null, matchedFormerThread = false) => {
     const callerMember = memberOverride ?? (rawActor ? resolveMemberRef(room, rawActor) : null);
     return {
       scopeId: room.roomId,
       room,
       callerMember,
       matchedBy,
+      matchedFormerThread,
     };
   };
 
-  // 1. Explicit UUID roomId -> direct lookup.
-  if (rawRoomId && UUID_RE.test(rawRoomId)) {
-    const room = await getGroupRoom(hostDataDir, rawRoomId);
+  // 1. Explicit UUID or prefixed group room ref (`group:<uuid>`, `codex://groups/<uuid>`) -> direct lookup.
+  const extractedRoomId = rawRoomId ? extractRoomIdFromRef(rawRoomId) : null;
+  if (extractedRoomId) {
+    const room = await getGroupRoom(hostDataDir, extractedRoomId);
     if (room) return finishWithRoom(room, "roomId");
     // Allow explicit UUID board scope even if room JSON was already deleted.
-    return { scopeId: rawRoomId, room: null, callerMember: null, matchedBy: "roomId" };
+    return {
+      scopeId: extractedRoomId,
+      room: null,
+      callerMember: null,
+      matchedBy: "roomId",
+      matchedFormerThread: false,
+    };
   }
 
-  // 2. ThreadId lookup -> exact room + exact callerMember.
+  // 2. ThreadId lookup -> exact room + exact callerMember (including formerThreadIds after reset/rebind).
   if (rawThreadId) {
     const found = await findGroupRoomByThreadId(hostDataDir, rawThreadId);
     if (found) {
-      return finishWithRoom(found.room, "threadId", found.member);
+      return finishWithRoom(found.room, "threadId", found.member, Boolean(found.matchedFormerThread));
     }
     if (!rawRoomId && !rawTitle && !rawCwd) {
       return {
@@ -491,6 +552,7 @@ export async function resolveGroupRoomRef(hostDataDir, input = {}) {
         room: null,
         callerMember: null,
         matchedBy: "session",
+        matchedFormerThread: false,
       };
     }
   }

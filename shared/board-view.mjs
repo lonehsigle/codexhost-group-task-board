@@ -265,6 +265,7 @@ export function mountTaskBoardView({
   compact = false,
   initialScopeId = null,
   initialSessionId = null,
+  initialTaskId = null,
   allowScopeSwitch = true,
   onBoardChanged = null,
   onNavigateThread = null,
@@ -349,6 +350,10 @@ export function mountTaskBoardView({
   let removeDocClickListener = null;
   let lastViewKey = null;
   let lastListScrollTop = 0;
+  let pendingSelectTaskSelector =
+    initialTaskId !== null && initialTaskId !== undefined && String(initialTaskId).trim()
+      ? String(initialTaskId).trim()
+      : null;
   let disposed = false;
 
   const t = (key, vars) => createTranslator(state.locale)(key, vars);
@@ -475,9 +480,41 @@ export function mountTaskBoardView({
   function roomSignature(room) {
     if (!room) return "";
     const memberSig = (room.members ?? [])
-      .map((m) => `${m.memberId}:${m.displayName}:${m.status}:${m.runtimeState ?? ""}:${m.isLeader ? 1 : 0}`)
+      .map(
+        (m) =>
+          `${m.memberId}:${m.displayName}:${m.threadId ?? ""}:${m.status}:${m.runtimeState ?? ""}:${m.isLeader ? 1 : 0}`,
+      )
       .join(",");
-    return `${room.roomId}|${room.rosterVersion}|${room.memoryVersion}|${room.relayPaused ? 1 : 0}|${room.leaderMemberId ?? ""}|${memberSig}`;
+    return `${room.roomId}|${room.title ?? ""}|${room.rosterVersion}|${room.formerSeatHistoryVersion ?? 0}|${room.memoryVersion}|${room.relayPaused ? 1 : 0}|${room.leaderMemberId ?? ""}|${memberSig}`;
+  }
+
+  function findTaskBySelector(tasks, rawSelector) {
+    if (!Array.isArray(tasks) || rawSelector === null || rawSelector === undefined) return null;
+    const selector = String(rawSelector).trim();
+    if (!selector) return null;
+    const exact = tasks.find((item) => item.id === selector);
+    if (exact) return exact;
+    const shortMatch = /^#?(\d+)$/u.exec(selector);
+    if (shortMatch) {
+      const shortId = Number.parseInt(shortMatch[1], 10);
+      return tasks.find((item) => item.shortId === shortId) ?? null;
+    }
+    return null;
+  }
+
+  function applyPendingTaskSelection() {
+    if (!pendingSelectTaskSelector) return;
+    const target = findTaskBySelector(state.board.tasks, pendingSelectTaskSelector);
+    pendingSelectTaskSelector = null;
+    if (!target) return;
+    if (state.detailDirty && state.selectedTaskId && state.selectedTaskId !== target.id) {
+      return;
+    }
+    state.selectedTaskId = target.id;
+    state.detailDirty = false;
+    state.artifactPreview = null;
+    state.showMoreMenu = false;
+    initDetailDraft(target);
   }
 
   async function loadBoard({ silent = false, discardDraft = false } = {}) {
@@ -610,6 +647,7 @@ export function mountTaskBoardView({
         state.memberFilterId = null;
       }
       if (discardDraft) state.detailDirty = false;
+      applyPendingTaskSelection();
       if (state.selectedTaskId) {
         const currentTask =
           state.board.tasks.find((item) => item.id === state.selectedTaskId) ?? null;
@@ -3599,7 +3637,15 @@ export function mountTaskBoardView({
   }
 
   return {
-    setScope(nextScopeId) {
+    setScope(nextScopeId, options = null) {
+      const nextTask =
+        options && typeof options === "object" && (options.taskId ?? options.task)
+          ? String(options.taskId ?? options.task).trim() || null
+          : null;
+      if (nextScopeId === state.scopeId && nextTask) {
+        this.selectTask(nextTask);
+        return;
+      }
       state.scopeId = nextScopeId;
       state.manualScopeOverride = true;
       state.memberFilterId = null;
@@ -3608,9 +3654,34 @@ export function mountTaskBoardView({
       state.showMoreMenu = false;
       state.detailDraft = null;
       state.detailDirty = false;
+      pendingSelectTaskSelector = nextTask;
       lastListScrollTop = 0;
       resetCreateDraft();
       void loadBoard();
+    },
+    selectTask(taskSelector) {
+      const normalized =
+        taskSelector !== null && taskSelector !== undefined ? String(taskSelector).trim() : "";
+      if (!normalized) return false;
+      const found = findTaskBySelector(state.board.tasks, normalized);
+      if (found) {
+        if (state.detailDirty && state.selectedTaskId && state.selectedTaskId !== found.id) {
+          return false;
+        }
+        pendingSelectTaskSelector = null;
+        state.selectedTaskId = found.id;
+        state.detailDirty = false;
+        state.artifactPreview = null;
+        state.showMoreMenu = false;
+        initDetailDraft(found);
+        render();
+        return true;
+      }
+      pendingSelectTaskSelector = normalized;
+      if (!state.loading) {
+        void loadBoard({ silent: true });
+      }
+      return false;
     },
     async setSession(nextSessionId) {
       if (!nextSessionId || nextSessionId === state.sessionId) return;
@@ -3659,8 +3730,9 @@ export function mountTaskBoardView({
       notifyHostTitle();
       render();
     },
-    refresh() {
-      void loadBoard();
+    refresh(options = null) {
+      const silent = Boolean(options && typeof options === "object" && options.silent === true);
+      void loadBoard({ silent });
     },
     dispose,
   };

@@ -73,12 +73,14 @@
   color-scheme: light;
 }
 
-:host-context([data-theme="dark"]),
-:host-context(.dark),
-:host-context([data-theme="dark"]) .gtbp-wrap,
-:host-context([data-theme="dark"]) .gtb-shell,
-:host-context(.dark) .gtbp-wrap,
-:host-context(.dark) .gtb-shell,
+/* Standard explicit dark mode hooks (cross-browser safe, no :host-context) */
+:host([data-color-scheme="dark"]),
+:host([data-color-scheme="dark"]) .gtbp-wrap,
+:host([data-color-scheme="dark"]) .gtb-shell,
+.gtbp-wrap[data-color-scheme="dark"],
+.gtbp-wrap[data-color-scheme="dark"] .gtb-shell,
+[data-color-scheme="dark"] .gtbp-wrap,
+[data-color-scheme="dark"] .gtb-shell,
 [data-theme="dark"] .gtbp-wrap,
 [data-theme="dark"] .gtb-shell {
   --gtb-bg: var(--cx-page-bg, #0f172a);
@@ -138,10 +140,16 @@
   color-scheme: dark;
 }
 
-@media (prefers-color-scheme: dark) {
-  :host-context(:not([data-theme="light"])),
-  :host-context(:not([data-theme="light"])) .gtbp-wrap,
-  :host-context(:not([data-theme="light"])) .gtb-shell {
+/* Legacy Chromium ancestor dark-mode fallback when host does not expose api.colorScheme */
+:host-context([data-color-scheme="dark"]),
+:host-context([data-color-scheme="dark"]) .gtbp-wrap,
+:host-context([data-color-scheme="dark"]) .gtb-shell,
+:host-context([data-theme="dark"]),
+:host-context(.dark),
+:host-context([data-theme="dark"]) .gtbp-wrap,
+:host-context([data-theme="dark"]) .gtb-shell,
+:host-context(.dark) .gtbp-wrap,
+:host-context(.dark) .gtb-shell {
   --gtb-bg: var(--cx-page-bg, #0f172a);
   --gtb-surface: rgba(248, 250, 252, 0.04);
   --gtb-surface-hover: rgba(248, 250, 252, 0.075);
@@ -194,8 +202,78 @@
   --gtb-purple-dot: #a78bfa;
 
   --gtb-neutral-dot: #64748b;
+  --gtb-seg-active-bg: rgba(248, 250, 252, 0.13);
   --gtb-shadow-menu: 0 10px 28px rgba(0, 0, 0, 0.42), 0 1px 2px rgba(0, 0, 0, 0.28);
+  color-scheme: dark;
+}
+
+@media (prefers-color-scheme: dark) {
+  :host(:not([data-color-scheme="light"])),
+  .gtbp-wrap:not([data-color-scheme="light"]),
+  .gtbp-wrap:not([data-color-scheme="light"]) .gtb-shell {
+  --gtb-bg: var(--cx-page-bg, #0f172a);
+  --gtb-surface: rgba(248, 250, 252, 0.04);
+  --gtb-surface-hover: rgba(248, 250, 252, 0.075);
+  --gtb-card-bg: rgba(248, 250, 252, 0.028);
+  --gtb-menu-bg: #1e293b;
+
+  --gtb-border: rgba(248, 250, 252, 0.095);
+  --gtb-border-strong: rgba(248, 250, 252, 0.18);
+  --gtb-border-subtle: rgba(248, 250, 252, 0.06);
+
+  --gtb-fg: var(--cx-page-text, #f1f5f9);
+  --gtb-fg-secondary: #cbd5e1;
+  --gtb-fg-muted: var(--cx-page-text-muted, #94a3b8);
+
+  --gtb-disabled-bg: rgba(248, 250, 252, 0.06);
+  --gtb-disabled-fg: #64748b;
+  --gtb-disabled-border: transparent;
+
+  --gtb-accent-solid: var(--cx-page-accent, #3b82f6);
+  --gtb-accent-solid-hover: #60a5fa;
+  --gtb-accent-solid-fg: #ffffff;
+
+  --gtb-accent-bg: rgba(96, 165, 250, 0.14);
+  --gtb-accent-bg-hover: rgba(96, 165, 250, 0.22);
+  --gtb-accent-fg: #93c5fd;
+  --gtb-accent-border: rgba(96, 165, 250, 0.28);
+
+  --gtb-green-bg: rgba(74, 222, 128, 0.12);
+  --gtb-green-bg-hover: rgba(74, 222, 128, 0.19);
+  --gtb-green-fg: #86efac;
+  --gtb-green-border: rgba(74, 222, 128, 0.26);
+  --gtb-green-dot: #4ade80;
+
+  --gtb-amber-bg: rgba(251, 191, 36, 0.13);
+  --gtb-amber-bg-hover: rgba(251, 191, 36, 0.20);
+  --gtb-amber-fg: #fcd34d;
+  --gtb-amber-border: rgba(251, 191, 36, 0.28);
+  --gtb-amber-dot: #fbbf24;
+
+  --gtb-red-bg: rgba(248, 113, 113, 0.13);
+  --gtb-red-bg-hover: rgba(248, 113, 113, 0.20);
+  --gtb-red-fg: #fca5a5;
+  --gtb-red-border: rgba(248, 113, 113, 0.28);
+  --gtb-red-dot: #f87171;
+
+  --gtb-purple-bg: rgba(167, 139, 250, 0.14);
+  --gtb-purple-bg-hover: rgba(167, 139, 250, 0.22);
+  --gtb-purple-fg: #c4b5fd;
+  --gtb-purple-border: rgba(167, 139, 250, 0.28);
+  --gtb-purple-dot: #a78bfa;
+
+  --gtb-neutral-dot: #64748b;
+  --gtb-seg-active-bg: rgba(248, 250, 252, 0.13);
+  --gtb-shadow-menu: 0 10px 28px rgba(0, 0, 0, 0.42), 0 1px 2px rgba(0, 0, 0, 0.28);
+  color-scheme: dark;
   }
+}
+
+.gtbp-wrap input,
+.gtbp-wrap textarea,
+.gtbp-wrap select,
+.gtbp-wrap button {
+  color-scheme: inherit;
 }
 
 :host,

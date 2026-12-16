@@ -33,7 +33,7 @@ import {
 
 const SERVER_INFO = {
   name: "codexhost-group-task-board",
-  version: "1.4.0",
+  version: "1.5.0",
 };
 const EXPECTED_REVISION = {
   type: "integer",
@@ -729,6 +729,7 @@ export class McpTaskServer {
       room: enrichedRoom,
       callerMember,
       matchedBy: resolved.matchedBy,
+      matchedFormerThread: Boolean(resolved.matchedFormerThread),
     };
   }
 
@@ -812,7 +813,8 @@ export class McpTaskServer {
       };
     }
 
-    const { scopeId, room, callerMember, matchedBy } = await this.#resolveRoomAndScope(args);
+    const { scopeId, room, callerMember, matchedBy, matchedFormerThread } =
+      await this.#resolveRoomAndScope(args);
 
     if (name === "group_room_context") {
       const board = await this.#store.getBoard(scopeId);
@@ -934,6 +936,7 @@ export class McpTaskServer {
         structured: {
           scopeId,
           matchedBy,
+          matchedFormerThread,
           collaborationMode: autoCollabEnabled ? "auto_dispatch" : "manual",
           autoCollabEnabled,
           room: room

@@ -1,6 +1,6 @@
 # Group Task Board (MCP) — CodexHost 群聊任务协同看板插件
 
-面向 [CodexHost](https://github.com/BytePioneer-AI/codex-host) 多 Agent 群聊（v0.37+ 含领队模式、共享群记忆、Slim `<codexhost_group>` 信封与右侧工作区栏）的独立统一 Host 扩展（`manifestVersion: 2`，支持 **Codex Desktop** 与 **CH Web**），零第三方依赖、零侵入主干代码。
+面向 [CodexHost](https://github.com/BytePioneer-AI/codex-host) 多 Agent 群聊（兼容 v0.37 至最新 v0.48+，含领队模式、共享群记忆、成员会话重置/重绑、实时群聊推送、Slim `<codexhost_group>` 信封与右侧工作区栏）的独立统一 Host 扩展（`manifestVersion: 2`，支持 **Codex Desktop** 与 **CH Web**），零第三方依赖、零侵入主干代码。
 
 将多 Agent 群聊中的**过程流（消息时间线）**与**执行状态面（共享任务看板）**彻底解耦——显著降低人类审阅的信息密度占用，并通过标准本地 **MCP Server** 与官方本机群聊接口让人类和所有群成员 Agent 实时共享任务归属、串行依赖、阻塞卡点与交付产物。
 
@@ -9,6 +9,15 @@
 | 群聊右侧工作区栏原地任务看板 | 任务详情与 Markdown 预览 / 关联产物 | 跨端多群指挥台与 MCP 一键接入 |
 | --- | --- | --- |
 | ![群聊右侧栏任务看板](assets/screenshot-sidebar.png) | ![任务详情与产物](assets/screenshot-detail.png) | ![跨群指挥台与 MCP 接入](assets/screenshot-page.png) |
+
+## v1.5.0 适配最新版 CodexHost (v0.45–v0.48+)
+
+- **成员重置/重绑会话兼容（`formerThreadIds`）**：群成员在最新版 CodexHost 执行原地重置会话（`groups/member/reset`）或重绑（`groups/member/rebind`）后，后端 `findGroupRoomByThreadId` 与 MCP 工具支持按四级优先级（活跃当前会话 → 活跃历史 `formerThreadIds` → 已移出当前会话 → 已移出历史 `formerThreadIds`）精准归属原群与成员，避免切换旧会话时掉出群看板；同时 `GroupTaskDispatcher` 在检测到成员 `threadId` 变更时自动重置空闲防抖窗口，防止重置瞬间误派发。
+- **远端镜像群与远端 Peer 成员防碰撞隔离**：自动识别并跳过远端镜像群（`remote`）以及远端 Peer 成员（`hostId` / `remote`），不在本机活动态与空闲候选人计算中混用远端 `threadId`，彻底杜绝跨机 `threadId` 碰撞。
+- **实时群聊快照推送（`api.threads.watchGroups`）**：CH Web 右侧栏接入 v0.47.1+ 官方 `api.threads.watchGroups` 订阅（120ms 防抖静默刷新），建群、改名、增删成员、切换领队或重置成员会话即时同步，无需等待轮询；老版本宿主自动平滑降级。
+- **右侧栏直达定位（`context.params` / `context.onParamsChange`）**：支持通过 `api.rightSidebar.openTab("task-board", { params: { roomId, taskId } })` 直达指定群聊或具体任务详情（兼容 UUID、短编号 `#12` 与 `group:<uuid>` 引用）；设置弹窗改动同步后即时静默刷新已挂载看板。
+- **跨端主题与深色表单同步（`api.colorScheme` / `api.onColorSchemeChange`）**：跨群管理页显式订阅宿主的亮/暗主题与 `api.hostTarget`，同步 `data-color-scheme` 与 `color-scheme`（覆盖仅依赖系统 `prefers-color-scheme` 的偏差），并在右侧栏与管理页统一补充原生表单 `color-scheme: inherit`，消除深色模式下下拉框白底问题。
+- **发布级静态安全与契约校验门禁**：`npm run pack` 新增版本一致性、图片魔数与体积上限、运行时静态安全扫描（禁 `eval` / `new Function` / `child_process`、禁 Desktop 链接器不支持的动态 `import()` 与裸包名、禁 CSS `@import`）及 SHA-256 校验输出。
 
 ## v1.4.0 搜索与多人协作
 
@@ -63,7 +72,7 @@
 ## 安装方式
 
 1. **从插件市场安装**：在 CodexHost Web「插件」中心或 Desktop「设置 → 插件」搜索 **群聊任务协同看板 (MCP)** 一键安装。
-2. **手动导入**。使用本地构建的 `dist/group-task-board-v1.4.0.zip` 或从 [Releases](https://github.com/lonehsigle/codexhost-group-task-board/releases/latest) 下载已发布的插件 ZIP，在插件中心选择「导入插件」，核对版本并启用。
+2. **手动导入**。使用本地构建的 `dist/group-task-board-v1.5.0.zip` 或从 [Releases](https://github.com/lonehsigle/codexhost-group-task-board/releases/latest) 下载已发布的插件 ZIP，在插件中心选择「导入插件」，核对版本并启用。
 
 ## MCP 接入方式
 
@@ -100,7 +109,7 @@
 
 ```bash
 npm test      # 运行存储、群聊解析、产物预览、官方桥接、双模式开关、空闲自动派发、MCP 工具与后端 RPC 全套单测
-npm run pack  # 打包 dist/package/ 与 dist/group-task-board-v1.4.0.zip
+npm run pack  # 静态安全校验并打包 dist/package/ 与 dist/group-task-board-v1.5.0.zip
 ```
 
 ## 开源许可

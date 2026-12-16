@@ -248,7 +248,8 @@ export class HostGroupBridge {
     const runtimeMap = runtimeMapOverride ?? (await this.getThreadRuntimeMap());
     const members = await Promise.all(
       room.members.map(async (member) => {
-        const runtime = runtimeMap.get(member.threadId) ?? null;
+        // Skip local activity matching for remote Peer members to avoid cross-host threadId collisions.
+        const runtime = member.isRemote ? null : runtimeMap.get(member.threadId) ?? null;
         let harnessName = runtime?.harnessName ?? null;
         if (!harnessName && member.harnessId) {
           const described = await this.describeHarness(member.harnessId);
