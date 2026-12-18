@@ -38,6 +38,20 @@ function detectContainerLocale(container) {
   );
 }
 
+function detectContainerColorScheme(container) {
+  const closestScheme =
+    container.closest?.("[data-cx-color-scheme]")?.getAttribute("data-cx-color-scheme") ||
+    container.closest?.("[data-color-scheme]")?.getAttribute("data-color-scheme") ||
+    container.closest?.("[data-theme]")?.getAttribute("data-theme") ||
+    document.documentElement.getAttribute?.("data-cx-color-scheme") ||
+    document.documentElement.getAttribute?.("data-color-scheme") ||
+    document.documentElement.getAttribute?.("data-theme") ||
+    "";
+  const normalized = String(closestScheme).trim().toLowerCase();
+  if (normalized === "dark" || normalized === "light") return normalized;
+  return null;
+}
+
 export function activate(api) {
   const invoke = (method, params) =>
     api.backend.invoke(method, params === undefined ? undefined : cleanJson(params));
@@ -137,6 +151,18 @@ export function activate(api) {
         host.className = "gtb-rightbar-root";
         container.replaceChildren(host);
 
+        const syncRightbarColorScheme = () => {
+          const scheme = detectContainerColorScheme(container);
+          if (scheme) {
+            host.setAttribute?.("data-color-scheme", scheme);
+            if (host.style) host.style.colorScheme = scheme;
+          } else {
+            host.removeAttribute?.("data-color-scheme");
+            if (host.style) host.style.colorScheme = "";
+          }
+        };
+        syncRightbarColorScheme();
+
         const resolveSessionRef = (sessionObj) => {
           if (!sessionObj) return null;
           if (typeof sessionObj === "string") return sessionObj.trim() || null;
@@ -171,7 +197,9 @@ export function activate(api) {
           signal: context.signal,
           compact: true,
           initialScopeId: initialParams.scopeId,
-          initialSessionId: resolveSessionRef(context.roomId || context.groupId || context.sessionId),
+          initialSessionId: resolveSessionRef(
+            context.roomId || context.groupId || context.sessionId || context.session,
+          ),
           initialTaskId: initialParams.taskId,
           allowScopeSwitch: true,
           onNavigateThread: openThread,
@@ -211,19 +239,25 @@ export function activate(api) {
               })
             : () => {};
 
-        const langSources = new Set([document.documentElement]);
-        const closestLang = container.closest?.("[lang]");
-        if (closestLang) langSources.add(closestLang);
-        const langObserver = new MutationObserver(() => {
+        const attrSources = new Set([document.documentElement]);
+        for (const selector of ["[lang]", "[data-cx-color-scheme]", "[data-color-scheme]", "[data-theme]"]) {
+          const matched = container.closest?.(selector);
+          if (matched) attrSources.add(matched);
+        }
+        const hostAttrObserver = new MutationObserver(() => {
           view.setLocale(detectContainerLocale(container));
+          syncRightbarColorScheme();
         });
-        for (const source of langSources) {
-          langObserver.observe(source, { attributes: true, attributeFilter: ["lang"] });
+        for (const source of attrSources) {
+          hostAttrObserver.observe(source, {
+            attributes: true,
+            attributeFilter: ["lang", "data-cx-color-scheme", "data-color-scheme", "data-theme"],
+          });
         }
 
         return () => {
           mountedViews.delete(view);
-          langObserver.disconnect();
+          hostAttrObserver.disconnect();
           stopSession();
           stopParams();
           view.dispose();

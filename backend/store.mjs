@@ -21,21 +21,33 @@ const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "
 const VIDEO_EXTS = new Set(["mp4", "webm", "mov", "m4v", "ogv", "mkv"]);
 const AUDIO_EXTS = new Set(["mp3", "wav", "ogg", "m4a", "flac", "aac", "opus"]);
 
-/** Recursively strip undefined / non-finite values so Host IPC JSON serializer never throws. */
-export function toJsonSafe(value) {
+/** Recursively strip undefined / non-finite / circular values so Host IPC JSON serializer never throws. */
+export function toJsonSafe(value, seen = new WeakSet()) {
   if (value === null || value === undefined) return null;
   if (typeof value === "boolean" || typeof value === "string") return value;
   if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "bigint") return value.toString();
+  if (typeof value === "function" || typeof value === "symbol") return null;
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? null : value.toISOString();
+  }
   if (Array.isArray(value)) {
-    return value.map((item) => toJsonSafe(item));
+    if (seen.has(value)) return null;
+    seen.add(value);
+    const arr = value.map((item) => toJsonSafe(item, seen));
+    seen.delete(value);
+    return arr;
   }
   if (typeof value === "object") {
+    if (seen.has(value)) return null;
+    seen.add(value);
     const out = {};
     for (const [key, item] of Object.entries(value)) {
       if (item === undefined || typeof item === "function" || typeof item === "symbol") continue;
       if (typeof item === "number" && !Number.isFinite(item)) continue;
-      out[key] = toJsonSafe(item);
+      out[key] = toJsonSafe(item, seen);
     }
+    seen.delete(value);
     return out;
   }
   return String(value);

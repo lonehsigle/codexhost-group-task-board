@@ -13,12 +13,12 @@
 
   /* Light theme surfaces & hairline borders */
   --gtb-bg: var(--cx-page-bg, #ffffff);
-  --gtb-surface: rgba(15, 23, 42, 0.028);
+  --gtb-surface: var(--cx-page-surface, rgba(15, 23, 42, 0.028));
   --gtb-surface-hover: rgba(15, 23, 42, 0.055);
   --gtb-card-bg: var(--cx-page-bg, #ffffff);
   --gtb-menu-bg: var(--cx-page-bg, #ffffff);
 
-  --gtb-border: rgba(15, 23, 42, 0.085);
+  --gtb-border: var(--cx-page-border, rgba(15, 23, 42, 0.085));
   --gtb-border-strong: rgba(15, 23, 42, 0.15);
   --gtb-border-subtle: rgba(15, 23, 42, 0.055);
 
@@ -73,23 +73,25 @@
   color-scheme: light;
 }
 
-/* Standard explicit dark mode hooks (cross-browser safe, no :host-context) */
+/* Standard explicit dark mode hooks (Shadow DOM + CH Web Light DOM data-cx-color-scheme) */
 :host([data-color-scheme="dark"]),
 :host([data-color-scheme="dark"]) .gtbp-wrap,
 :host([data-color-scheme="dark"]) .gtb-shell,
 .gtbp-wrap[data-color-scheme="dark"],
 .gtbp-wrap[data-color-scheme="dark"] .gtb-shell,
-[data-color-scheme="dark"] .gtbp-wrap,
-[data-color-scheme="dark"] .gtb-shell,
-[data-theme="dark"] .gtbp-wrap,
-[data-theme="dark"] .gtb-shell {
+[data-cx-color-scheme="dark"] .gtbp-wrap:not([data-color-scheme="light"]),
+[data-cx-color-scheme="dark"] .gtb-shell:not([data-color-scheme="light"]),
+[data-color-scheme="dark"] .gtbp-wrap:not([data-color-scheme="light"]),
+[data-color-scheme="dark"] .gtb-shell:not([data-color-scheme="light"]),
+[data-theme="dark"] .gtbp-wrap:not([data-color-scheme="light"]),
+[data-theme="dark"] .gtb-shell:not([data-color-scheme="light"]) {
   --gtb-bg: var(--cx-page-bg, #0f172a);
-  --gtb-surface: rgba(248, 250, 252, 0.04);
+  --gtb-surface: var(--cx-page-surface, rgba(248, 250, 252, 0.04));
   --gtb-surface-hover: rgba(248, 250, 252, 0.075);
   --gtb-card-bg: rgba(248, 250, 252, 0.028);
   --gtb-menu-bg: #1e293b;
 
-  --gtb-border: rgba(248, 250, 252, 0.095);
+  --gtb-border: var(--cx-page-border, rgba(248, 250, 252, 0.095));
   --gtb-border-strong: rgba(248, 250, 252, 0.18);
   --gtb-border-subtle: rgba(248, 250, 252, 0.06);
 
@@ -141,6 +143,9 @@
 }
 
 /* Legacy Chromium ancestor dark-mode fallback when host does not expose api.colorScheme */
+:host-context([data-cx-color-scheme="dark"]),
+:host-context([data-cx-color-scheme="dark"]) .gtbp-wrap,
+:host-context([data-cx-color-scheme="dark"]) .gtb-shell,
 :host-context([data-color-scheme="dark"]),
 :host-context([data-color-scheme="dark"]) .gtbp-wrap,
 :host-context([data-color-scheme="dark"]) .gtb-shell,
@@ -151,12 +156,12 @@
 :host-context(.dark) .gtbp-wrap,
 :host-context(.dark) .gtb-shell {
   --gtb-bg: var(--cx-page-bg, #0f172a);
-  --gtb-surface: rgba(248, 250, 252, 0.04);
+  --gtb-surface: var(--cx-page-surface, rgba(248, 250, 252, 0.04));
   --gtb-surface-hover: rgba(248, 250, 252, 0.075);
   --gtb-card-bg: rgba(248, 250, 252, 0.028);
   --gtb-menu-bg: #1e293b;
 
-  --gtb-border: rgba(248, 250, 252, 0.095);
+  --gtb-border: var(--cx-page-border, rgba(248, 250, 252, 0.095));
   --gtb-border-strong: rgba(248, 250, 252, 0.18);
   --gtb-border-subtle: rgba(248, 250, 252, 0.06);
 
@@ -208,16 +213,16 @@
 }
 
 @media (prefers-color-scheme: dark) {
-  :host(:not([data-color-scheme="light"])),
-  .gtbp-wrap:not([data-color-scheme="light"]),
-  .gtbp-wrap:not([data-color-scheme="light"]) .gtb-shell {
+  :host(:not([data-color-scheme="light"]):not([data-cx-color-scheme="light"])),
+  .gtbp-wrap:not([data-color-scheme="light"]):not([data-cx-color-scheme="light"]),
+  .gtbp-wrap:not([data-color-scheme="light"]):not([data-cx-color-scheme="light"]) .gtb-shell {
   --gtb-bg: var(--cx-page-bg, #0f172a);
-  --gtb-surface: rgba(248, 250, 252, 0.04);
+  --gtb-surface: var(--cx-page-surface, rgba(248, 250, 252, 0.04));
   --gtb-surface-hover: rgba(248, 250, 252, 0.075);
   --gtb-card-bg: rgba(248, 250, 252, 0.028);
   --gtb-menu-bg: #1e293b;
 
-  --gtb-border: rgba(248, 250, 252, 0.095);
+  --gtb-border: var(--cx-page-border, rgba(248, 250, 252, 0.095));
   --gtb-border-strong: rgba(248, 250, 252, 0.18);
   --gtb-border-subtle: rgba(248, 250, 252, 0.06);
 
@@ -276,6 +281,14 @@
   color-scheme: inherit;
 }
 
+:host([data-color-scheme="dark"]) .gtbp-wrap select option,
+.gtbp-wrap[data-color-scheme="dark"] select option,
+[data-cx-color-scheme="dark"] .gtbp-wrap:not([data-color-scheme="light"]) select option,
+[data-color-scheme="dark"] .gtbp-wrap:not([data-color-scheme="light"]) select option {
+  background: #1e293b;
+  color: #f1f5f9;
+}
+
 :host,
 .gtbp-wrap {
   color: var(--gtb-fg);
@@ -294,7 +307,7 @@
 
 .gtbp-wrap {
   min-height: 100%;
-  padding: 20px 24px 28px;
+  padding: calc(20px + var(--dsh-frame-top-clearance, 0px)) 24px 28px;
   display: flex;
   flex-direction: column;
   gap: 16px;

@@ -16,12 +16,12 @@
 
   /* Light theme surfaces & hairline borders */
   --gtb-bg: var(--cx-page-bg, #ffffff);
-  --gtb-surface: rgba(15, 23, 42, 0.028);
+  --gtb-surface: var(--cx-page-surface, rgba(15, 23, 42, 0.028));
   --gtb-surface-hover: rgba(15, 23, 42, 0.055);
   --gtb-card-bg: var(--cx-page-bg, #ffffff);
   --gtb-menu-bg: var(--cx-page-bg, #ffffff);
 
-  --gtb-border: rgba(15, 23, 42, 0.085);
+  --gtb-border: var(--cx-page-border, rgba(15, 23, 42, 0.085));
   --gtb-border-strong: rgba(15, 23, 42, 0.15);
   --gtb-border-subtle: rgba(15, 23, 42, 0.055);
 
@@ -76,7 +76,13 @@
   color-scheme: light;
 }
 
-/* Explicit dark mode hooks */
+/* Explicit dark mode hooks (including CodexHost v0.49+ CH Web data-cx-color-scheme) */
+html[data-cx-color-scheme="dark"] .gtb-rightbar-root,
+html[data-cx-color-scheme="dark"] .gtb-shell,
+[data-cx-color-scheme="dark"] .gtb-rightbar-root,
+[data-cx-color-scheme="dark"] .gtb-shell,
+.gtb-rightbar-root[data-color-scheme="dark"],
+.gtb-rightbar-root[data-color-scheme="dark"] .gtb-shell,
 html[data-color-scheme="dark"] .gtb-rightbar-root,
 html[data-color-scheme="dark"] .gtb-shell,
 body[data-color-scheme="dark"] .gtb-rightbar-root,
@@ -92,12 +98,12 @@ body[data-theme="dark"] .gtb-shell,
 .dark .gtb-rightbar-root,
 .dark .gtb-shell {
   --gtb-bg: var(--cx-page-bg, #0f172a);
-  --gtb-surface: rgba(248, 250, 252, 0.04);
+  --gtb-surface: var(--cx-page-surface, rgba(248, 250, 252, 0.04));
   --gtb-surface-hover: rgba(248, 250, 252, 0.075);
   --gtb-card-bg: rgba(248, 250, 252, 0.028);
   --gtb-menu-bg: #1e293b;
 
-  --gtb-border: rgba(248, 250, 252, 0.095);
+  --gtb-border: var(--cx-page-border, rgba(248, 250, 252, 0.095));
   --gtb-border-strong: rgba(248, 250, 252, 0.18);
   --gtb-border-subtle: rgba(248, 250, 252, 0.06);
 
@@ -149,15 +155,17 @@ body[data-theme="dark"] .gtb-shell,
 }
 
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]):not([data-color-scheme="light"]) .gtb-rightbar-root,
-  :root:not([data-theme="light"]):not([data-color-scheme="light"]) .gtb-shell {
+  :root:not([data-theme="light"]):not([data-color-scheme="light"]):not([data-cx-color-scheme="light"])
+    .gtb-rightbar-root:not([data-color-scheme="light"]):not([data-cx-color-scheme="light"]),
+  :root:not([data-theme="light"]):not([data-color-scheme="light"]):not([data-cx-color-scheme="light"])
+    .gtb-shell:not([data-color-scheme="light"]):not([data-cx-color-scheme="light"]) {
     --gtb-bg: var(--cx-page-bg, #0f172a);
-    --gtb-surface: rgba(248, 250, 252, 0.04);
+    --gtb-surface: var(--cx-page-surface, rgba(248, 250, 252, 0.04));
     --gtb-surface-hover: rgba(248, 250, 252, 0.075);
     --gtb-card-bg: rgba(248, 250, 252, 0.028);
     --gtb-menu-bg: #1e293b;
 
-    --gtb-border: rgba(248, 250, 252, 0.095);
+    --gtb-border: var(--cx-page-border, rgba(248, 250, 252, 0.095));
     --gtb-border-strong: rgba(248, 250, 252, 0.18);
     --gtb-border-subtle: rgba(248, 250, 252, 0.06);
 
@@ -213,6 +221,15 @@ body[data-theme="dark"] .gtb-shell,
 .gtb-rightbar-root select,
 .gtb-rightbar-root button {
   color-scheme: inherit;
+}
+
+[data-cx-color-scheme="dark"] .gtb-rightbar-root select option,
+[data-color-scheme="dark"] .gtb-rightbar-root select option,
+.gtb-rightbar-root[data-color-scheme="dark"] select option,
+[data-theme="dark"] .gtb-rightbar-root select option,
+.dark .gtb-rightbar-root select option {
+  background: #1e293b;
+  color: #f1f5f9;
 }
 
 /* Base root & shell */

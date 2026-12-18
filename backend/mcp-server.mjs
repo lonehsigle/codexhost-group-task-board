@@ -33,7 +33,7 @@ import {
 
 const SERVER_INFO = {
   name: "codexhost-group-task-board",
-  version: "1.5.0",
+  version: "1.6.0",
 };
 const EXPECTED_REVISION = {
   type: "integer",
@@ -693,12 +693,27 @@ export class McpTaskServer {
     this.#startedAt = null;
     if (!server) return;
     await new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      // Strictly shorter than CodexHost v0.49+ 1,000ms backend dispose timeout.
+      const timer = setTimeout(done, 500);
+      timer.unref?.();
       try {
+        server.closeIdleConnections?.();
         server.closeAllConnections?.();
       } catch {
         // ignore
       }
-      server.close(() => resolve());
+      try {
+        server.close(done);
+      } catch {
+        done();
+      }
     });
   }
 
@@ -831,7 +846,13 @@ export class McpTaskServer {
           : 0;
       const recentMessages =
         room && recentLimit > 0
-          ? (await readGroupMessages(this.#hostDataDir, room.roomId, { limit: recentLimit })).messages
+          ? (
+              await readGroupMessages(this.#hostDataDir, room.roomId, {
+                limit: recentLimit,
+                includePrivate: false,
+                viewerMemberId: callerMember?.memberId ?? null,
+              })
+            ).messages
           : [];
 
       const activeMembers = (room?.members ?? []).filter((m) => m.status !== "removed");
@@ -1057,6 +1078,8 @@ export class McpTaskServer {
         const read = await readGroupMessages(this.#hostDataDir, room.roomId, {
           seqs: [t.sourceMessageSeq],
           maxExcerptLength: 500,
+          includePrivate: false,
+          viewerMemberId: callerMember?.memberId ?? null,
         });
         sourceMessage = read.messages[0] ?? null;
       }
@@ -1306,6 +1329,8 @@ export class McpTaskServer {
         const read = await readGroupMessages(this.#hostDataDir, room.roomId, {
           seqs: [t.sourceMessageSeq],
           maxExcerptLength: 500,
+          includePrivate: false,
+          viewerMemberId: claimerMember?.memberId ?? callerMember?.memberId ?? null,
         });
         sourceMessage = read.messages[0] ?? null;
       }

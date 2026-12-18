@@ -1,6 +1,6 @@
 # Group Task Board (MCP) — CodexHost 群聊任务协同看板插件
 
-面向 [CodexHost](https://github.com/BytePioneer-AI/codex-host) 多 Agent 群聊（兼容 v0.37 至最新 v0.48+，含领队模式、共享群记忆、成员会话重置/重绑、实时群聊推送、Slim `<codexhost_group>` 信封与右侧工作区栏）的独立统一 Host 扩展（`manifestVersion: 2`，支持 **Codex Desktop** 与 **CH Web**），零第三方依赖、零侵入主干代码。
+面向 [CodexHost](https://github.com/BytePioneer-AI/codex-host) 多 Agent 群聊（兼容 v0.37 至最新 v0.49+，含领队模式、共享群记忆、私聊密语可见性隔离、无项目工作区、成员会话重置/重绑、实时群聊推送、Slim `<codexhost_group>` 信封与右侧工作区栏）的独立统一 Host 扩展（`manifestVersion: 2`，支持 **Codex Desktop** 与 **CH Web**），零第三方依赖、零侵入主干代码。
 
 将多 Agent 群聊中的**过程流（消息时间线）**与**执行状态面（共享任务看板）**彻底解耦——显著降低人类审阅的信息密度占用，并通过标准本地 **MCP Server** 与官方本机群聊接口让人类和所有群成员 Agent 实时共享任务归属、串行依赖、阻塞卡点与交付产物。
 
@@ -9,6 +9,14 @@
 | 群聊右侧工作区栏原地任务看板 | 任务详情与 Markdown 预览 / 关联产物 | 跨端多群指挥台与 MCP 一键接入 |
 | --- | --- | --- |
 | ![群聊右侧栏任务看板](assets/screenshot-sidebar.png) | ![任务详情与产物](assets/screenshot-detail.png) | ![跨群指挥台与 MCP 接入](assets/screenshot-page.png) |
+
+## v1.6.0 适配最新版 CodexHost (v0.49.0，兼容 v0.45–v0.49+)
+
+- **严格 JSON 清洗、2 MiB IPC 载荷守卫与 `<1s` 快速关停**：统一通过 `guardIpcResponse` 守卫全部后端 RPC 返回值（加固 `toJsonSafe` 防 `undefined`/`NaN`/`Infinity`/`bigint`/环引用，并自动优雅裁剪超大响应或将超限媒体降级为 `too_large`）；将内联媒体预览上限收敛至 ~1.31 MiB（Base64 后安全低于 2 MiB 硬上限）；`McpTaskServer.stop()` 增加 `closeIdleConnections`/`closeAllConnections` 与 500ms 兜底超时，确保在 CodexHost v0.49.0 `1000ms` 关停时限内快速无阻塞退出。
+- **有界并发 `ctx.harnesses.describe` 保护**：在 `HostGroupBridge` 内置并发槽位队列（上限 8，严格低于宿主 v0.49.0 `harness` 车道 16 并发限制），多群大花名册并发刷新绝不撞穿宿主 IPC 并发限流。
+- **v0.49 群私聊密语隔离（`visibleToMemberIds`）与无项目群（`projectlessWorkspace`）**：`readGroupMessages` 新增严格对齐宿主的 `viewerMemberId` 可见性校验，MCP 工具（`group_room_context`、`group_task_get`、`group_task_claim`）与自动派发去重均仅读取公开消息及目标成员可见密语，防止跨成员信息泄露；完整解析 `projectlessWorkspace`、`member.cwd` / `projectless` 与 `memorySha256`，支持按无项目工作区目录匹配群聊及解析相对路径交付产物。
+- **CH Web 亮暗主题同步、Desktop 顶部安全区与 `Escape` 捕获防误关**：右侧栏与跨群主面板全面适配 CH Web v0.49.0 `data-cx-color-scheme` 属性及 `--cx-page-surface`/`--cx-page-border` 变量（修复系统与宿主主题反色时的暗色误触发与深色下拉框白底）；跨群页面适配 Desktop 沉浸式标题栏 `var(--dsh-frame-top-clearance, 0px)` 顶部安全区；内层 `Escape` 快捷键升级为捕获阶段监听并阻止冒泡，避免关闭弹窗/预览/详情时误关 CodexHost v0.49.0 独立主面板。
+- **打包校验门禁与官方 `hostExtensionManifestV2Schema` 完全对齐**：`npm run pack` 新增 Windows 保留名、可移植相对路径与 32 层深度校验、大小写/NFC 路径去重、官方扩展包文件后缀白名单、禁止 `.host-extension-generation.json`、`backend.entry` 与前端入口互斥、单脚本 2 MiB 与总截图 2 MiB 上限及去注释静态安全扫描。
 
 ## v1.5.0 适配最新版 CodexHost (v0.45–v0.48+)
 
@@ -41,7 +49,7 @@
 
 - **已完成界面交付产物直达与内置只读预览器（v1.3.0 新增）**：
   - **卡片直达交付入口**：已完成任务卡片取消整体灰暗淡化，改为绿色语义左边框；卡片内直接展示带类型图标的**产物芯片**（最多 3 个 + `+N 项`）与绿色主按钮 **「查看产物」/「查看产物 (N)」**，切换到「已完成」筛选时同步呈现已完成任务数与交付产物总数统计横幅。
-  - **内置安全只读预览器（`artifact.preview` RPC）**：支持按群聊 `defaultCwd` 自动解析相对路径（兼容 `~/` 与 `file://`），支持 **Markdown（渲染/源码一键切换）、代码/纯文本（256 KiB 截断提示）、图片（点击原图/适应缩放）、音频/视频播放、目录浏览（逐级下钻与返回上层）、外部 HTTP(S) 链接**，以及缺失/超大（> 8 MiB）/二进制文件友好提示；SVG 按纯文本安全展示避免脚本执行风险。
+  - **内置安全只读预览器（`artifact.preview` RPC）**：支持按群聊 `defaultCwd`（及 v0.49+ 无项目群 `projectlessWorkspace`）自动解析相对路径（兼容 `~/` 与 `file://`），支持 **Markdown（渲染/源码一键切换）、代码/纯文本（256 KiB 截断提示）、图片（点击原图/适应缩放）、音频/视频播放、目录浏览（逐级下钻与返回上层）、外部 HTTP(S) 链接**，以及缺失/超大（> 1.31 MiB 媒体受宿主 2 MiB IPC 安全上限约束）/二进制文件友好提示；SVG 按纯文本安全展示避免脚本执行风险。
   - **详情页产物置顶高亮**：已完成/已取消任务的详情页自动将交付产物卡片置顶高亮，支持多产物标签页与分页器连续浏览。
 - **右侧栏整体视觉优化与跨群总览页一致体验（v1.3.0 新增）**：
   - 顶部工具栏减负：将「复制协作规则」「复制简报」收拢进右上角 **「更多工具」** 下拉菜单（附说明文案，兼容 Shadow DOM 点击外部关闭），刷新按钮图标化；筛选胶囊补齐「待办」与「已完成」实时计数徽章；全面微调卡片层次、圆角轻阴影及浅色/深色主题对比度。
@@ -72,7 +80,7 @@
 ## 安装方式
 
 1. **从插件市场安装**：在 CodexHost Web「插件」中心或 Desktop「设置 → 插件」搜索 **群聊任务协同看板 (MCP)** 一键安装。
-2. **手动导入**。使用本地构建的 `dist/group-task-board-v1.5.0.zip` 或从 [Releases](https://github.com/lonehsigle/codexhost-group-task-board/releases/latest) 下载已发布的插件 ZIP，在插件中心选择「导入插件」，核对版本并启用。
+2. **手动导入**。使用本地构建的 `dist/group-task-board-v1.6.0.zip` 或从 [Releases](https://github.com/lonehsigle/codexhost-group-task-board/releases/latest) 下载已发布的插件 ZIP，在插件中心选择「导入插件」，核对版本并启用。
 
 ## MCP 接入方式
 
@@ -109,7 +117,7 @@
 
 ```bash
 npm test      # 运行存储、群聊解析、产物预览、官方桥接、双模式开关、空闲自动派发、MCP 工具与后端 RPC 全套单测
-npm run pack  # 静态安全校验并打包 dist/package/ 与 dist/group-task-board-v1.5.0.zip
+npm run pack  # 静态安全校验、v0.49 Schema 审计并打包 dist/package/ 与 dist/group-task-board-v1.6.0.zip
 ```
 
 ## 开源许可

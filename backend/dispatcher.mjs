@@ -656,9 +656,11 @@ export class GroupTaskDispatcher {
           // Dedup guard: skip auto-posting if a recent group message posted after `queuedAt`
           // already mentioned this member with `#shortId`
           if (queuedAtMs > 0) {
-            const recent = await readGroupMessages(this.#hostDataDir, room.roomId, { limit: 8 }).catch(
-              () => ({ messages: [] }),
-            );
+            const recent = await readGroupMessages(this.#hostDataDir, room.roomId, {
+              limit: 8,
+              includePrivate: false,
+              viewerMemberId: member.memberId,
+            }).catch(() => ({ messages: [] }));
             const shortTokenRe = new RegExp(`#${freshTask.shortId}(?!\\d)`, "u");
             const alreadyMentioned = recent.messages.find((msg) => {
               const msgTs = msg.createdAt ? Date.parse(msg.createdAt) || 0 : 0;

@@ -24,12 +24,14 @@ export function resolveHostDataDir(extensionDataDir) {
   return path.resolve(extensionDataDir, "..", "..");
 }
 
-/** Normalize a thread reference, stripping optional `codex://threads/` prefix. */
+/** Normalize a thread reference, stripping optional `codex://threads/` or `thread:` prefix. */
 export function normalizeThreadId(raw) {
   if (typeof raw !== "string") return "";
   const trimmed = raw.trim();
   if (!trimmed) return "";
-  return trimmed.startsWith("codex://threads/") ? trimmed.slice("codex://threads/".length) : trimmed;
+  if (trimmed.startsWith("codex://threads/")) return trimmed.slice("codex://threads/".length).trim();
+  if (trimmed.startsWith("thread:")) return trimmed.slice("thread:".length).trim();
+  return trimmed;
 }
 
 /**
@@ -156,6 +158,10 @@ function normalizeMember(raw, roomLastSeq, leaderMemberId) {
   const unreadCount =
     status === "removed" ? 0 : Math.max(0, (roomLastSeq || 0) - lastDeliveredSeq);
 
+  const cwd = typeof raw.cwd === "string" && raw.cwd.trim() ? raw.cwd.trim() : null;
+  const cwdPinned = raw.cwdPinned === true;
+  const projectless = raw.projectless === true;
+
   return {
     memberId,
     handle,
@@ -164,6 +170,9 @@ function normalizeMember(raw, roomLastSeq, leaderMemberId) {
     formerThreadIds,
     isRemote,
     harnessId: typeof raw.harnessId === "string" && raw.harnessId.trim() ? raw.harnessId.trim() : null,
+    cwd,
+    cwdPinned,
+    projectless,
     status,
     note,
     roleSlug,
@@ -221,10 +230,27 @@ function normalizeRoom(raw, expectedId) {
       ? raw.memoryMaxBytes
       : GROUP_MEMORY_DEFAULT_MAX_BYTES;
 
+  const rawProjectless =
+    raw.projectlessWorkspace && typeof raw.projectlessWorkspace === "object"
+      ? raw.projectlessWorkspace
+      : null;
+  const projectlessWorkspace =
+    rawProjectless &&
+    typeof rawProjectless.workspaceRoot === "string" &&
+    rawProjectless.workspaceRoot.trim() &&
+    typeof rawProjectless.outputDirectory === "string" &&
+    rawProjectless.outputDirectory.trim()
+      ? {
+          workspaceRoot: rawProjectless.workspaceRoot.trim(),
+          outputDirectory: rawProjectless.outputDirectory.trim(),
+        }
+      : null;
+
   return {
     roomId,
     title,
     defaultCwd: typeof raw.defaultCwd === "string" && raw.defaultCwd.trim() ? raw.defaultCwd.trim() : null,
+    projectlessWorkspace,
     pinned: raw.pinned === true,
     createdAt: typeof raw.createdAt === "string" ? raw.createdAt : "",
     updatedAt:
@@ -254,8 +280,12 @@ function normalizeRoom(raw, expectedId) {
         ? raw.formerSeatHistoryVersion
         : 0,
     memoryVersion: Number.isInteger(raw.memoryVersion) && raw.memoryVersion >= 0 ? raw.memoryVersion : 0,
+    memorySha256:
+      typeof raw.memorySha256 === "string" && /^[0-9a-f]{64}$/iu.test(raw.memorySha256.trim())
+        ? raw.memorySha256.trim().toLowerCase()
+        : null,
     memoryMaxBytes,
-    isRemote: Boolean(raw.remote),
+    isRemote: Boolean(raw.remote) || roomId.startsWith("remote:"),
     members,
   };
 }
@@ -473,15 +503,32 @@ function normalizePathForMatch(p) {
   return path.resolve(p.trim()).replace(/[\\/]+$/u, "").toLowerCase();
 }
 
+function extractRoomCandidateCwds(room) {
+  const candidates = [];
+  if (room?.defaultCwd) candidates.push(room.defaultCwd);
+  if (room?.projectlessWorkspace?.workspaceRoot) {
+    candidates.push(room.projectlessWorkspace.workspaceRoot);
+  }
+  if (room?.projectlessWorkspace?.outputDirectory) {
+    candidates.push(room.projectlessWorkspace.outputDirectory);
+  }
+  return candidates;
+}
+
 function cwdMatchesRoom(room, normalizedCwd) {
-  if (!room.defaultCwd || !normalizedCwd) return false;
-  const roomCwd = normalizePathForMatch(room.defaultCwd);
-  if (!roomCwd) return false;
-  return (
-    normalizedCwd === roomCwd ||
-    normalizedCwd.startsWith(`${roomCwd}/`) ||
-    normalizedCwd.startsWith(`${roomCwd}\\`)
-  );
+  if (!normalizedCwd) return false;
+  for (const candidate of extractRoomCandidateCwds(room)) {
+    const roomCwd = normalizePathForMatch(candidate);
+    if (!roomCwd) continue;
+    if (
+      normalizedCwd === roomCwd ||
+      normalizedCwd.startsWith(`${roomCwd}/`) ||
+      normalizedCwd.startsWith(`${roomCwd}\\`)
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function formatAmbiguousRoomsError(hint, matches) {
@@ -676,6 +723,11 @@ function sanitizeStoredMessage(raw, maxExcerptLength = 280) {
     ? raw.mentionedMemberIds.filter((id) => typeof id === "string" && id.trim()).slice(0, 20)
     : [];
 
+  const visibleToMemberIds = Array.isArray(raw.visibleToMemberIds)
+    ? raw.visibleToMemberIds.filter((id) => typeof id === "string" && id.trim()).slice(0, 64)
+    : null;
+  const isPrivate = visibleToMemberIds !== null;
+
   return {
     seq: raw.seq,
     messageId: typeof raw.messageId === "string" ? raw.messageId : null,
@@ -684,6 +736,8 @@ function sanitizeStoredMessage(raw, maxExcerptLength = 280) {
     senderName,
     replyToSeq: Number.isInteger(raw.replyToSeq) && raw.replyToSeq > 0 ? raw.replyToSeq : null,
     mentionedMemberIds,
+    isPrivate,
+    visibleToMemberIds,
     excerpt,
     attachments,
     createdAt: typeof raw.createdAt === "string" ? raw.createdAt : "",
@@ -751,8 +805,15 @@ export async function readGroupMessages(hostDataDir, roomId, options = {}) {
         ? seqFilter.size
         : 10;
 
+  const includePrivate = options.includePrivate !== false;
+  const viewerMemberId =
+    typeof options.viewerMemberId === "string" && options.viewerMemberId.trim()
+      ? options.viewerMemberId.trim()
+      : null;
+
   const seqKey = seqFilter ? [...seqFilter].sort((a, b) => a - b).join(",") : "";
-  const cacheKey = `${meta.filePath}|${meta.mtimeMs}|${meta.size}|${seqKey}|${fromSeq ?? ""}|${toSeq ?? ""}|${limit}|${maxExcerptLength}`;
+  const visibilityKey = includePrivate ? "all" : `v:${viewerMemberId ?? "public"}`;
+  const cacheKey = `${meta.filePath}|${meta.mtimeMs}|${meta.size}|${seqKey}|${fromSeq ?? ""}|${toSeq ?? ""}|${limit}|${maxExcerptLength}|${visibilityKey}`;
   if (messageQueryCache.has(cacheKey)) {
     return messageQueryCache.get(cacheKey);
   }
@@ -771,6 +832,11 @@ export async function readGroupMessages(hostDataDir, roomId, options = {}) {
     try {
       const item = JSON.parse(trimmed);
       if (!Number.isInteger(item?.seq) || item.seq <= 0) continue;
+      if (!includePrivate && Array.isArray(item.visibleToMemberIds)) {
+        if (!viewerMemberId || !item.visibleToMemberIds.includes(viewerMemberId)) {
+          continue;
+        }
+      }
       if (seqFilter && !seqFilter.has(item.seq)) continue;
       if (fromSeq !== null && item.seq < fromSeq) continue;
       if (toSeq !== null && item.seq > toSeq) continue;

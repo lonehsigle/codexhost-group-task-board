@@ -2381,7 +2381,9 @@ export function mountTaskBoardView({
     search?.addEventListener("compositionend", updateQuery);
     search?.addEventListener("keydown", (event) => {
       if (event.key === "Escape" && !event.isComposing && search.value) {
-        event.preventDefault();
+        event.preventDefault?.();
+        event.stopPropagation?.();
+        event.stopImmediatePropagation?.();
         search.value = "";
         updateQuery();
       }
@@ -3571,8 +3573,14 @@ export function mountTaskBoardView({
 
     if (e.key !== "Escape") return;
 
-    if (state.showMoreMenu) {
+    const consumeEscape = () => {
       e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation?.();
+    };
+
+    if (state.showMoreMenu) {
+      consumeEscape();
       state.showMoreMenu = false;
       render();
       root.querySelector("[data-gtb-more-toggle]")?.focus();
@@ -3580,7 +3588,7 @@ export function mountTaskBoardView({
     }
 
     if (state.artifactPreview) {
-      e.preventDefault();
+      consumeEscape();
       const pv = state.artifactPreview;
       if (pv.overridePath) {
         void openArtifactPreview(pv.taskId, pv.index, { fromDetail: pv.fromDetail });
@@ -3592,14 +3600,14 @@ export function mountTaskBoardView({
     }
 
     if (state.reassigningTaskId) {
-      e.preventDefault();
+      consumeEscape();
       state.reassigningTaskId = null;
       render();
       return;
     }
 
     if (state.selectedTaskId && (isInsideRoot || !isTyping)) {
-      e.preventDefault();
+      consumeEscape();
       if (isInsideRoot && isTyping && state.detailDirty) {
         active?.blur?.();
         return;
@@ -3611,7 +3619,9 @@ export function mountTaskBoardView({
       render();
     }
   };
-  document.addEventListener("keydown", onDocumentKeyDown);
+  const ownerDoc = root.ownerDocument || document;
+  // Use capture phase so Escape closes inner menus/previews/detail drawers before CodexHost v0.49+ dismisses standalone main panels.
+  ownerDoc.addEventListener("keydown", onDocumentKeyDown, true);
 
   const dispose = () => {
     if (disposed) return;
@@ -3625,7 +3635,7 @@ export function mountTaskBoardView({
       removeDocClickListener = null;
     }
     document.removeEventListener("visibilitychange", onVisibilityChange);
-    document.removeEventListener("keydown", onDocumentKeyDown);
+    ownerDoc.removeEventListener("keydown", onDocumentKeyDown, true);
     root.replaceChildren();
   };
 

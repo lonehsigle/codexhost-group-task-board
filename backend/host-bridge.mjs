@@ -13,6 +13,8 @@ const CLI_CREDENTIALS_MAX_BYTES = 4_096;
 const BRIDGE_TIMEOUT_MS = 6_500;
 const HOST_SERVICE_TIMEOUT_MS = 2_500;
 const ACTIVITY_CACHE_TTL_MS = 1_200;
+// Strictly below CodexHost v0.49+ backend IPC harness lane ceiling (16 concurrent requests).
+const MAX_CONCURRENT_HARNESS_DESCRIBES = 8;
 
 function withTimeout(promise, ms) {
   let timer = null;
@@ -132,6 +134,27 @@ export class HostGroupBridge {
   #activityInflight = null;
   #harnessCache = new Map();
   #harnessInflight = new Map();
+  #harnessActiveCount = 0;
+  #harnessWaiters = [];
+
+  #acquireHarnessSlot() {
+    if (this.#harnessActiveCount < MAX_CONCURRENT_HARNESS_DESCRIBES) {
+      this.#harnessActiveCount += 1;
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      this.#harnessWaiters.push(resolve);
+    });
+  }
+
+  #releaseHarnessSlot() {
+    const next = this.#harnessWaiters.shift();
+    if (next) {
+      next();
+    } else {
+      this.#harnessActiveCount = Math.max(0, this.#harnessActiveCount - 1);
+    }
+  }
 
   constructor({ hostDataDir, ctx = null }) {
     this.#hostDataDir = hostDataDir;
@@ -213,17 +236,19 @@ export class HostGroupBridge {
     return map;
   }
 
-  /** Cached & inflight-deduped lookup of Harness display name via `ctx.harnesses.describe(id)`. */
+  /** Cached, inflight-deduped & concurrency-bounded lookup of Harness display name via `ctx.harnesses.describe(id)`. */
   async describeHarness(harnessId) {
     if (!harnessId || typeof harnessId !== "string") return null;
     if (this.#harnessCache.has(harnessId)) return this.#harnessCache.get(harnessId);
     if (typeof this.#ctx?.harnesses?.describe !== "function") return null;
     if (this.#harnessInflight.has(harnessId)) return this.#harnessInflight.get(harnessId);
-    const pending = withTimeout(
-      Promise.resolve().then(() => this.#ctx.harnesses.describe(harnessId)),
-      HOST_SERVICE_TIMEOUT_MS,
-    )
-      .then((info) => {
+    const pending = (async () => {
+      await this.#acquireHarnessSlot();
+      try {
+        const info = await withTimeout(
+          Promise.resolve().then(() => this.#ctx.harnesses.describe(harnessId)),
+          HOST_SERVICE_TIMEOUT_MS,
+        );
         const result =
           info && typeof info === "object"
             ? {
@@ -233,11 +258,13 @@ export class HostGroupBridge {
             : null;
         this.#harnessCache.set(harnessId, result);
         return result;
-      })
-      .catch(() => null)
-      .finally(() => {
+      } catch {
+        return null;
+      } finally {
+        this.#releaseHarnessSlot();
         this.#harnessInflight.delete(harnessId);
-      });
+      }
+    })();
     this.#harnessInflight.set(harnessId, pending);
     return pending;
   }

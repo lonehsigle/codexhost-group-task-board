@@ -4,7 +4,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const ARTIFACT_MAX_TEXT_BYTES = 256 * 1024; // 256 KiB
-export const ARTIFACT_MAX_MEDIA_BYTES = 8 * 1024 * 1024; // 8 MiB
+// Bounded so Base64 data URL + JSON envelope stays strictly under CodexHost's 2 MiB backend IPC frame limit.
+export const ARTIFACT_MAX_MEDIA_BYTES = 1344 * 1024; // ~1.31 MiB raw (~1.75 MiB base64)
 export const ARTIFACT_MAX_DIR_ENTRIES = 80;
 
 const IMAGE_MIMES = new Map([
@@ -168,7 +169,13 @@ export function resolveArtifactLocalPath(rawPath, defaultCwd = null) {
  * Safely inspect and build a read-only preview payload for a task artifact.
  * Supports remote http(s) URLs, images, audio/video, Markdown, text/code, and directories.
  */
-export async function previewArtifact({ rawPath, kind = null, label = null, defaultCwd = null }) {
+export async function previewArtifact({
+  rawPath,
+  kind = null,
+  label = null,
+  defaultCwd = null,
+  fallbackCwds = null,
+}) {
   const trimmed = typeof rawPath === "string" ? rawPath.trim() : "";
   if (!trimmed || trimmed.includes("\0")) {
     throw new Error("path is required");
@@ -200,14 +207,40 @@ export async function previewArtifact({ rawPath, kind = null, label = null, defa
     };
   }
 
-  const resolvedPath = resolveArtifactLocalPath(trimmed, defaultCwd);
-  const fileName = path.basename(resolvedPath) || label || trimmed;
-  const ext = path.extname(resolvedPath).toLowerCase();
-
+  let resolvedPath = resolveArtifactLocalPath(trimmed, defaultCwd);
   let info;
+  let lastStatError = null;
   try {
     info = await stat(resolvedPath);
   } catch (error) {
+    lastStatError = error;
+    // For relative paths in CodexHost v0.49+ projectless rooms, also probe projectlessWorkspace directories.
+    const isRelativeInput =
+      !/^file:\/\//iu.test(trimmed) &&
+      trimmed !== "~" &&
+      !trimmed.startsWith("~/") &&
+      !trimmed.startsWith("~\\") &&
+      !path.isAbsolute(trimmed);
+    if (isRelativeInput && Array.isArray(fallbackCwds)) {
+      for (const altCwd of fallbackCwds) {
+        if (typeof altCwd !== "string" || !altCwd.trim()) continue;
+        const candidatePath = resolveArtifactLocalPath(trimmed, altCwd);
+        if (candidatePath === resolvedPath) continue;
+        try {
+          info = await stat(candidatePath);
+          resolvedPath = candidatePath;
+          lastStatError = null;
+          break;
+        } catch {
+          // Keep trying remaining fallback directories.
+        }
+      }
+    }
+  }
+  const fileName = path.basename(resolvedPath) || label || trimmed;
+  const ext = path.extname(resolvedPath).toLowerCase();
+
+  if (!info) {
     return {
       exists: false,
       previewType: "missing",
@@ -219,7 +252,7 @@ export async function previewArtifact({ rawPath, kind = null, label = null, defa
       size: null,
       mtime: null,
       truncated: false,
-      errorCode: typeof error?.code === "string" ? error.code : "ENOENT",
+      errorCode: typeof lastStatError?.code === "string" ? lastStatError.code : "ENOENT",
     };
   }
 

@@ -29,6 +29,96 @@ import {
 } from "./store.mjs";
 import { buildStdioBridgeScript } from "./stdio-bridge-template.mjs";
 
+// CodexHost v0.45–v0.49+ backend subprocess IPC frame ceiling is 2 MiB (2,097,152 bytes); reserve envelope headroom.
+export const IPC_SAFE_MAX_BYTES = 1_850_000;
+
+function jsonByteLength(value) {
+  return Buffer.byteLength(JSON.stringify(value), "utf8");
+}
+
+function trimTaskForIpc(task, { maxDetail = 1200, maxNote = 300 } = {}) {
+  if (!task || typeof task !== "object") return task;
+  const out = { ...task };
+  if (typeof out.detail === "string" && out.detail.length > maxDetail) {
+    out.detail = `${out.detail.slice(0, maxDetail)}…`;
+  }
+  if (typeof out.progressNote === "string" && out.progressNote.length > maxNote) {
+    out.progressNote = `${out.progressNote.slice(0, maxNote)}…`;
+  }
+  return out;
+}
+
+/**
+ * Guarantee every backend RPC response obeys CodexHost strict JSON IPC serialization
+ * (no undefined/NaN/Infinity/function/symbol/bigint) and never breaches the 2 MiB IPC frame ceiling.
+ */
+export function guardIpcResponse(method, rawValue, maxBytes = IPC_SAFE_MAX_BYTES) {
+  const safe = toJsonSafe(rawValue);
+  if (jsonByteLength(safe) <= maxBytes) return safe;
+
+  if (safe && typeof safe === "object" && !Array.isArray(safe)) {
+    const trimmed = { ...safe, ipcTruncated: true };
+
+    // 1. Artifact media preview exceeding IPC ceiling degrades cleanly to `too_large`
+    if (
+      typeof trimmed.dataUrl === "string" &&
+      (trimmed.previewType === "image" ||
+        trimmed.previewType === "audio" ||
+        trimmed.previewType === "video")
+    ) {
+      const mediaCategory = trimmed.previewType;
+      delete trimmed.dataUrl;
+      trimmed.previewType = "too_large";
+      trimmed.mediaCategory = mediaCategory;
+      trimmed.maxBytes = Math.floor((maxBytes * 3) / 4);
+      if (jsonByteLength(trimmed) <= maxBytes) return trimmed;
+    }
+
+    // 2. Large text preview or markdown brief trimming
+    const maxTextChars = Math.min(120_000, Math.max(1_024, Math.floor(maxBytes * 0.45)));
+    if (typeof trimmed.text === "string" && trimmed.text.length > maxTextChars) {
+      trimmed.text = `${trimmed.text.slice(0, maxTextChars)}\n\n[Truncated to fit CodexHost 2 MiB IPC limit]`;
+      trimmed.truncated = true;
+      if (jsonByteLength(trimmed) <= maxBytes) return trimmed;
+    }
+    const maxBriefChars = Math.min(24_000, Math.max(512, Math.floor(maxBytes * 0.25)));
+    if (typeof trimmed.brief === "string" && trimmed.brief.length > maxBriefChars) {
+      trimmed.brief = `${trimmed.brief.slice(0, maxBriefChars)}\n…`;
+      if (jsonByteLength(trimmed) <= maxBytes) return trimmed;
+    }
+
+    // 3. Large board task lists / overview queues
+    if (trimmed.board && typeof trimmed.board === "object" && Array.isArray(trimmed.board.tasks)) {
+      trimmed.board = {
+        ...trimmed.board,
+        tasks: trimmed.board.tasks.map((t) => trimTaskForIpc(t, { maxDetail: 800, maxNote: 240 })),
+      };
+      if (jsonByteLength(trimmed) <= maxBytes) return trimmed;
+      trimmed.board = {
+        ...trimmed.board,
+        tasks: trimmed.board.tasks.map((t) => trimTaskForIpc(t, { maxDetail: 160, maxNote: 120 })),
+      };
+      if (jsonByteLength(trimmed) <= maxBytes) return trimmed;
+    }
+    for (const listKey of ["needsHumanTasks", "activeTasks", "queuedTasks"]) {
+      if (Array.isArray(trimmed[listKey])) {
+        trimmed[listKey] = trimmed[listKey]
+          .slice(0, 120)
+          .map((t) => trimTaskForIpc(t, { maxDetail: 240, maxNote: 160 }));
+      }
+    }
+    if (trimmed.sourceMessages && typeof trimmed.sourceMessages === "object") {
+      trimmed.sourceMessages = {};
+    }
+    if (jsonByteLength(trimmed) <= maxBytes) return trimmed;
+  }
+
+  const actualBytes = jsonByteLength(safe);
+  throw new Error(
+    `IPC response for "${method}" (${actualBytes} bytes) exceeds CodexHost 2 MiB transport limit. Narrow the filter or archive completed tasks.`,
+  );
+}
+
 const DEFAULT_SETTINGS = {
   mcpEnabled: true,
   mcpPort: 39741,
@@ -283,7 +373,14 @@ export async function activate(ctx) {
     return out;
   }
 
-  ctx.handle("status", async () => {
+  function registerHandler(method, fn) {
+    ctx.handle(method, async (rawParams) => {
+      const result = await fn(rawParams);
+      return guardIpcResponse(method, result);
+    });
+  }
+
+  registerHandler("status", async () => {
     const [rooms, bridgeStatus] = await Promise.all([buildRoomSummaries(), bridge.getBridgeStatus()]);
     let totalOpen = 0;
     let totalNeedsHuman = 0;
@@ -320,13 +417,13 @@ export async function activate(ctx) {
     });
   });
 
-  ctx.handle("rooms.list", async () => {
+  registerHandler("rooms.list", async () => {
     const [rooms, bridgeStatus] = await Promise.all([buildRoomSummaries(), bridge.getBridgeStatus()]);
     return toJsonSafe({ rooms, mcp: mcp.getStatus(), bridge: bridgeStatus });
   });
 
   /** Lightweight helper letting the right-sidebar view map a sessionId/roomRef -> owning group scope without reloading everything. */
-  ctx.handle("session.scope", async (rawParams) => {
+  registerHandler("session.scope", async (rawParams) => {
     const params = rawParams && typeof rawParams === "object" ? rawParams : {};
     const sessionId = typeof params.sessionId === "string" ? params.sessionId.trim() : "";
     if (!sessionId) {
@@ -350,7 +447,7 @@ export async function activate(ctx) {
     });
   });
 
-  ctx.handle("context.resolve", async (rawParams) => {
+  registerHandler("context.resolve", async (rawParams) => {
     const params = rawParams && typeof rawParams === "object" ? rawParams : {};
     const sessionId = typeof params.sessionId === "string" ? params.sessionId.trim() : "";
     const rawExplicitScopeId = typeof params.scopeId === "string" ? params.scopeId.trim() : "";
@@ -439,7 +536,7 @@ export async function activate(ctx) {
     });
   });
 
-  ctx.handle("board.get", async (rawParams) => {
+  registerHandler("board.get", async (rawParams) => {
     const params = rawParams && typeof rawParams === "object" ? rawParams : {};
     const scopeId = typeof params.scopeId === "string" ? params.scopeId.trim() : "";
     if (!scopeId) throw new Error("scopeId is required");
@@ -458,7 +555,7 @@ export async function activate(ctx) {
     });
   });
 
-  ctx.handle("room.messages", async (rawParams) => {
+  registerHandler("room.messages", async (rawParams) => {
     const params = rawParams && typeof rawParams === "object" ? rawParams : {};
     const roomId = typeof params.roomId === "string" ? params.roomId.trim() : "";
     const limit = Number.isInteger(params.limit) && params.limit > 0 ? Math.min(params.limit, 30) : 12;
@@ -467,7 +564,7 @@ export async function activate(ctx) {
     return toJsonSafe({ roomId, ...result });
   });
 
-  ctx.handle("board.overview", async () => {
+  registerHandler("board.overview", async () => {
     const [rooms, bridgeStatus] = await Promise.all([buildRoomSummaries(), bridge.getBridgeStatus()]);
     const roomById = new Map(rooms.map((r) => [r.roomId, r]));
     const allBoards = await store.listAllBoards();
@@ -544,7 +641,7 @@ export async function activate(ctx) {
     });
   });
 
-  ctx.handle("task.create", async (rawParams) => {
+  registerHandler("task.create", async (rawParams) => {
     const params = rawParams && typeof rawParams === "object" ? rawParams : {};
     const scopeId = typeof params.scopeId === "string" ? params.scopeId.trim() : "";
     if (!scopeId) throw new Error("scopeId is required");
@@ -639,7 +736,7 @@ export async function activate(ctx) {
     });
   });
 
-  ctx.handle("task.update", async (rawParams) => {
+  registerHandler("task.update", async (rawParams) => {
     const params = rawParams && typeof rawParams === "object" ? rawParams : {};
     const scopeId = typeof params.scopeId === "string" ? params.scopeId.trim() : "";
     if (!scopeId) throw new Error("scopeId is required");
@@ -681,7 +778,7 @@ export async function activate(ctx) {
   });
 
   /** Smart dispatch / queue / cancel-queue RPC for UI cards, detail view, and cross-room overview. */
-  ctx.handle("task.dispatch", async (rawParams) => {
+  registerHandler("task.dispatch", async (rawParams) => {
     const params = rawParams && typeof rawParams === "object" ? rawParams : {};
     const scopeId = typeof params.scopeId === "string" ? params.scopeId.trim() : "";
     if (!scopeId) throw new Error("scopeId is required");
@@ -731,7 +828,7 @@ export async function activate(ctx) {
   });
 
   /** Atomic task claim RPC (can also be triggered from UI quick-claim). */
-  ctx.handle("task.claim", async (rawParams) => {
+  registerHandler("task.claim", async (rawParams) => {
     if (!settings.autoDispatchOnIdle) {
       throw new Error(
         "Auto-dispatch collaboration mode is currently off (manual collaboration mode). Enable it from the task board toggle first.",
@@ -773,7 +870,7 @@ export async function activate(ctx) {
   });
 
   /** Trigger an immediate auto-dispatch sweep (useful for UI button or testing). */
-  ctx.handle("dispatcher.sweep", async () => {
+  registerHandler("dispatcher.sweep", async () => {
     if (!settings.autoDispatchOnIdle) {
       return toJsonSafe({
         dispatched: [],
@@ -789,7 +886,7 @@ export async function activate(ctx) {
     });
   });
 
-  ctx.handle("task.delete", async (rawParams) => {
+  registerHandler("task.delete", async (rawParams) => {
     const params = rawParams && typeof rawParams === "object" ? rawParams : {};
     const scopeId = typeof params.scopeId === "string" ? params.scopeId.trim() : "";
     if (!scopeId) throw new Error("scopeId is required");
@@ -807,7 +904,7 @@ export async function activate(ctx) {
     });
   });
 
-  ctx.handle("tasks.clearCompleted", async (rawParams) => {
+  registerHandler("tasks.clearCompleted", async (rawParams) => {
     const params = rawParams && typeof rawParams === "object" ? rawParams : {};
     const scopeId = typeof params.scopeId === "string" ? params.scopeId.trim() : "";
     if (!scopeId) throw new Error("scopeId is required");
@@ -825,7 +922,7 @@ export async function activate(ctx) {
   });
 
   /** Post a direct @follow-up message to the Group Chat via CodexHost's local External Client API. */
-  ctx.handle("group.postFollowUp", async (rawParams) => {
+  registerHandler("group.postFollowUp", async (rawParams) => {
     const params = rawParams && typeof rawParams === "object" ? rawParams : {};
     const scopeId = typeof params.scopeId === "string" ? params.scopeId.trim() : "";
     if (!scopeId) throw new Error("scopeId is required");
@@ -949,27 +1046,35 @@ export async function activate(ctx) {
   });
 
   /** Read-only artifact preview RPC (supports http(s) URLs, images, audio/video, Markdown, text/code, and directories). */
-  ctx.handle("artifact.preview", async (rawParams) => {
+  registerHandler("artifact.preview", async (rawParams) => {
     const params = rawParams && typeof rawParams === "object" ? rawParams : {};
     const rawPath = typeof params.path === "string" ? params.path.trim() : "";
     if (!rawPath) throw new Error("path is required");
     const scopeId = typeof params.scopeId === "string" ? params.scopeId.trim() : "";
     let defaultCwd = null;
+    const fallbackCwds = [];
     if (scopeId) {
       const room = await getGroupRoom(hostDataDir, scopeId).catch(() => null);
       if (room?.defaultCwd) defaultCwd = room.defaultCwd;
+      if (room?.projectlessWorkspace?.outputDirectory) {
+        fallbackCwds.push(room.projectlessWorkspace.outputDirectory);
+      }
+      if (room?.projectlessWorkspace?.workspaceRoot) {
+        fallbackCwds.push(room.projectlessWorkspace.workspaceRoot);
+      }
     }
     const preview = await previewArtifact({
       rawPath,
       kind: typeof params.kind === "string" ? params.kind.trim() : null,
       label: typeof params.label === "string" ? params.label.trim() : null,
       defaultCwd,
+      fallbackCwds,
     });
     return toJsonSafe(preview);
   });
 
   /** Post a 0-token non-waking system notice (`notice: true`) with the compact @-free task brief. */
-  ctx.handle("group.postNotice", async (rawParams) => {
+  registerHandler("group.postNotice", async (rawParams) => {
     const params = rawParams && typeof rawParams === "object" ? rawParams : {};
     const scopeId = typeof params.scopeId === "string" ? params.scopeId.trim() : "";
     if (!scopeId) throw new Error("scopeId is required");
@@ -994,7 +1099,7 @@ export async function activate(ctx) {
   });
 
   /** Idempotently sync this room's task-board collaboration protocol into `<roomId>.memory.md`. */
-  ctx.handle("group.syncMemoryProtocol", async (rawParams) => {
+  registerHandler("group.syncMemoryProtocol", async (rawParams) => {
     const params = rawParams && typeof rawParams === "object" ? rawParams : {};
     const scopeId = typeof params.scopeId === "string" ? params.scopeId.trim() : "";
     if (!scopeId) throw new Error("scopeId is required");
@@ -1037,7 +1142,7 @@ export async function activate(ctx) {
    * CRITICAL: Never calls `ctx.writeSettings()` here—otherwise Host bumps `settingsRevision`,
    * emits `extensions-changed`, re-fires `storage.onChange`, and causes an infinite restart loop.
    */
-  ctx.handle("settings.sync", async (rawParams) => {
+  registerHandler("settings.sync", async (rawParams) => {
     const input = rawParams && typeof rawParams === "object" ? rawParams : {};
     const currentStored = await ctx.readSettings().catch(() => settings);
     const merged = normalizeSettings({ ...currentStored, ...input });
@@ -1046,7 +1151,7 @@ export async function activate(ctx) {
   });
 
   /** Persist explicit user setting edits (only writes to Host when normalized values actually changed). */
-  ctx.handle("settings.apply", async (rawParams) => {
+  registerHandler("settings.apply", async (rawParams) => {
     const input = rawParams && typeof rawParams === "object" ? rawParams : {};
     const { persist = true, ...settingPatch } = input;
     const currentStoredRaw = await ctx.readSettings().catch(() => ({}));

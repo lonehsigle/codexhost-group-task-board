@@ -34,6 +34,11 @@ export async function mount(root, api) {
   const hostTarget =
     typeof api.hostTarget === "string" && api.hostTarget.trim() ? api.hostTarget.trim() : "";
 
+  const openThread =
+    api.navigate && typeof api.navigate.openThread === "function"
+      ? (threadId) => api.navigate.openThread(threadId)
+      : null;
+
   const state = {
     locale: api.locale || "en",
     colorScheme: normalizeColorScheme(api.colorScheme),
@@ -861,6 +866,7 @@ export async function mount(root, api) {
           compact: false,
           initialScopeId: state.selectedNav,
           allowScopeSwitch: false,
+          onNavigateThread: openThread,
           onBoardChanged: () => {
             void refreshSidebarCountsOnly();
           },
@@ -937,6 +943,30 @@ export async function mount(root, api) {
         }
       });
   };
+  let groupsRefreshTimer = null;
+  let sawInitialGroupsPush = false;
+  const stopWatchGroups =
+    api.threads && typeof api.threads.watchGroups === "function"
+      ? api.threads.watchGroups(() => {
+          if (disposed) return;
+          if (!sawInitialGroupsPush) {
+            sawInitialGroupsPush = true;
+            return;
+          }
+          if (groupsRefreshTimer) clearTimeout(groupsRefreshTimer);
+          groupsRefreshTimer = setTimeout(() => {
+            groupsRefreshTimer = null;
+            if (disposed) return;
+            if (boardController) {
+              void refreshOuterShellOnly();
+              boardController.refresh({ silent: true });
+            } else {
+              void refreshOverview();
+            }
+          }, 120);
+        })
+      : () => {};
+
   const stopStorage = api.storage.onChange((values) => {
     if (disposed) return;
     pendingSettingsValues = values ?? {};
@@ -948,8 +978,10 @@ export async function mount(root, api) {
   return () => {
     disposed = true;
     if (toastTimer) clearTimeout(toastTimer);
+    if (groupsRefreshTimer) clearTimeout(groupsRefreshTimer);
     stopLocale();
     stopColorScheme();
+    if (typeof stopWatchGroups === "function") stopWatchGroups();
     stopStorage();
     boardController?.dispose();
     root.replaceChildren();
