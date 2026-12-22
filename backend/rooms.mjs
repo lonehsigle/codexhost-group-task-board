@@ -161,6 +161,10 @@ function normalizeMember(raw, roomLastSeq, leaderMemberId) {
   const cwd = typeof raw.cwd === "string" && raw.cwd.trim() ? raw.cwd.trim() : null;
   const cwdPinned = raw.cwdPinned === true;
   const projectless = raw.projectless === true;
+  const threadCreatedByRoom = raw.threadCreatedByRoom === true;
+  const steeredSeqs = Array.isArray(raw.steeredSeqs)
+    ? [...new Set(raw.steeredSeqs.filter((n) => Number.isInteger(n) && n > 0))].slice(0, 64)
+    : [];
 
   return {
     memberId,
@@ -173,6 +177,8 @@ function normalizeMember(raw, roomLastSeq, leaderMemberId) {
     cwd,
     cwdPinned,
     projectless,
+    threadCreatedByRoom,
+    steeredSeqs,
     status,
     note,
     roleSlug,
@@ -246,9 +252,23 @@ function normalizeRoom(raw, expectedId) {
         }
       : null;
 
+  const avatar =
+    typeof raw.avatar === "string" && raw.avatar.trim() ? raw.avatar.trim() : null;
+  const pendingWakes = Array.isArray(raw.pendingWakes)
+    ? raw.pendingWakes
+        .filter((item) => item && typeof item === "object" && typeof item.memberId === "string" && item.memberId.trim())
+        .slice(0, 64)
+        .map((item) => ({
+          memberId: item.memberId.trim(),
+          triggerSeq: Number.isInteger(item.triggerSeq) && item.triggerSeq > 0 ? item.triggerSeq : null,
+          hop: Number.isInteger(item.hop) && item.hop >= 0 ? item.hop : 0,
+        }))
+    : [];
+
   return {
     roomId,
     title,
+    avatar,
     defaultCwd: typeof raw.defaultCwd === "string" && raw.defaultCwd.trim() ? raw.defaultCwd.trim() : null,
     projectlessWorkspace,
     pinned: raw.pinned === true,
@@ -286,6 +306,7 @@ function normalizeRoom(raw, expectedId) {
         : null,
     memoryMaxBytes,
     isRemote: Boolean(raw.remote) || roomId.startsWith("remote:"),
+    pendingWakes,
     members,
   };
 }
@@ -503,14 +524,26 @@ function normalizePathForMatch(p) {
   return path.resolve(p.trim()).replace(/[\\/]+$/u, "").toLowerCase();
 }
 
-function extractRoomCandidateCwds(room) {
+export function extractRoomCandidateCwds(room) {
   const candidates = [];
-  if (room?.defaultCwd) candidates.push(room.defaultCwd);
-  if (room?.projectlessWorkspace?.workspaceRoot) {
-    candidates.push(room.projectlessWorkspace.workspaceRoot);
-  }
-  if (room?.projectlessWorkspace?.outputDirectory) {
-    candidates.push(room.projectlessWorkspace.outputDirectory);
+  const seen = new Set();
+  const push = (value) => {
+    if (typeof value !== "string") return;
+    const trimmed = value.trim();
+    if (!trimmed) return;
+    const key = normalizePathForMatch(trimmed);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    candidates.push(trimmed);
+  };
+  push(room?.defaultCwd);
+  push(room?.projectlessWorkspace?.outputDirectory);
+  push(room?.projectlessWorkspace?.workspaceRoot);
+  if (Array.isArray(room?.members)) {
+    for (const member of room.members) {
+      if (!member || member.status === "removed" || member.isRemote) continue;
+      push(member.cwd);
+    }
   }
   return candidates;
 }
@@ -688,6 +721,42 @@ export async function resolveGroupRoomRef(hostDataDir, input = {}) {
   );
 }
 
+function sanitizeInteractionAnswer(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const memberName =
+    typeof raw.memberName === "string" && raw.memberName.trim() ? raw.memberName.trim() : "";
+  if (!memberName || !Array.isArray(raw.items) || raw.items.length === 0) return null;
+  const items = raw.items
+    .filter((item) => item && typeof item === "object" && typeof item.prompt === "string" && item.prompt.trim())
+    .slice(0, 16)
+    .map((item) => ({
+      prompt: item.prompt.trim(),
+      answers: Array.isArray(item.answers)
+        ? item.answers
+            .filter((ans) => typeof ans === "string" && ans.trim())
+            .slice(0, 16)
+            .map((ans) => ans.trim())
+        : [],
+      skipped: item.skipped === true,
+    }));
+  if (items.length === 0) return null;
+  return {
+    memberId:
+      typeof raw.memberId === "string" && raw.memberId.trim() ? raw.memberId.trim() : null,
+    memberName,
+    items,
+  };
+}
+
+function formatInteractionAnswerExcerpt(answer) {
+  if (!answer || !Array.isArray(answer.items) || answer.items.length === 0) return "";
+  const parts = answer.items.map((item) => {
+    const val = item.skipped ? "skipped" : item.answers.join(", ");
+    return val ? `${item.prompt}: ${val}` : item.prompt;
+  });
+  return `[Q&A · ${answer.memberName}] ${parts.join(" | ")}`;
+}
+
 function sanitizeStoredMessage(raw, maxExcerptLength = 280) {
   if (!raw || typeof raw !== "object") return null;
   if (!Number.isInteger(raw.seq) || raw.seq <= 0) return null;
@@ -703,7 +772,9 @@ function sanitizeStoredMessage(raw, maxExcerptLength = 280) {
         : senderType === "system"
           ? "System"
           : "User";
-  const cleanContent = stripGroupMentionLinks(typeof raw.content === "string" ? raw.content : "").trim();
+  const interactionAnswer = sanitizeInteractionAnswer(raw.interactionAnswer);
+  const rawCleanContent = stripGroupMentionLinks(typeof raw.content === "string" ? raw.content : "").trim();
+  const cleanContent = rawCleanContent || formatInteractionAnswerExcerpt(interactionAnswer);
   const excerpt =
     cleanContent.length > maxExcerptLength
       ? `${cleanContent.slice(0, Math.max(1, maxExcerptLength - 1)).trimEnd()}…`
@@ -735,9 +806,12 @@ function sanitizeStoredMessage(raw, maxExcerptLength = 280) {
     senderMemberId: typeof raw.senderMemberId === "string" ? raw.senderMemberId : null,
     senderName,
     replyToSeq: Number.isInteger(raw.replyToSeq) && raw.replyToSeq > 0 ? raw.replyToSeq : null,
+    triggerSeq: Number.isInteger(raw.triggerSeq) && raw.triggerSeq > 0 ? raw.triggerSeq : null,
     mentionedMemberIds,
+    mentionAll: raw.mentionAll === true,
     isPrivate,
     visibleToMemberIds,
+    interactionAnswer,
     excerpt,
     attachments,
     createdAt: typeof raw.createdAt === "string" ? raw.createdAt : "",

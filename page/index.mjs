@@ -34,7 +34,7 @@ export async function mount(root, api) {
   const hostTarget =
     typeof api.hostTarget === "string" && api.hostTarget.trim() ? api.hostTarget.trim() : "";
 
-  const openThread =
+  const nativeOpenThread =
     api.navigate && typeof api.navigate.openThread === "function"
       ? (threadId) => api.navigate.openThread(threadId)
       : null;
@@ -858,6 +858,13 @@ export async function mount(root, api) {
     ) {
       const contentEl = root.querySelector("[data-gtbp-content]");
       if (contentEl) {
+        const canOpenHostRoute = state.overview?.bridge?.canOpenHostRoute === true;
+        const effectiveOpenThread =
+          nativeOpenThread ??
+          (canOpenHostRoute ? (threadId) => invoke("host.navigate", { threadId }) : null);
+        const effectiveOpenRoom = canOpenHostRoute
+          ? (roomId) => invoke("host.navigate", { roomId })
+          : null;
         boardController = mountTaskBoardView({
           root: contentEl,
           invoke,
@@ -866,7 +873,8 @@ export async function mount(root, api) {
           compact: false,
           initialScopeId: state.selectedNav,
           allowScopeSwitch: false,
-          onNavigateThread: openThread,
+          onNavigateThread: effectiveOpenThread,
+          onNavigateRoom: effectiveOpenRoom,
           onBoardChanged: () => {
             void refreshSidebarCountsOnly();
           },
@@ -967,11 +975,14 @@ export async function mount(root, api) {
         })
       : () => {};
 
-  const stopStorage = api.storage.onChange((values) => {
-    if (disposed) return;
-    pendingSettingsValues = values ?? {};
-    flushSettingsSync();
-  });
+  const stopStorage =
+    api.storage && typeof api.storage.onChange === "function"
+      ? api.storage.onChange((values) => {
+          if (disposed) return;
+          pendingSettingsValues = values ?? {};
+          flushSettingsSync();
+        })
+      : () => {};
 
   await refreshOverview();
 

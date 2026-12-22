@@ -77,26 +77,26 @@
 }
 
 /* Explicit dark mode hooks (including CodexHost v0.49+ CH Web data-cx-color-scheme) */
-html[data-cx-color-scheme="dark"] .gtb-rightbar-root,
-html[data-cx-color-scheme="dark"] .gtb-shell,
-[data-cx-color-scheme="dark"] .gtb-rightbar-root,
-[data-cx-color-scheme="dark"] .gtb-shell,
+html[data-cx-color-scheme="dark"] .gtb-rightbar-root:not([data-color-scheme="light"]),
+html[data-cx-color-scheme="dark"] .gtb-rightbar-root:not([data-color-scheme="light"]) .gtb-shell,
+[data-cx-color-scheme="dark"] .gtb-rightbar-root:not([data-color-scheme="light"]),
+[data-cx-color-scheme="dark"] .gtb-rightbar-root:not([data-color-scheme="light"]) .gtb-shell,
 .gtb-rightbar-root[data-color-scheme="dark"],
 .gtb-rightbar-root[data-color-scheme="dark"] .gtb-shell,
-html[data-color-scheme="dark"] .gtb-rightbar-root,
-html[data-color-scheme="dark"] .gtb-shell,
-body[data-color-scheme="dark"] .gtb-rightbar-root,
-body[data-color-scheme="dark"] .gtb-shell,
-[data-color-scheme="dark"] .gtb-rightbar-root,
-[data-color-scheme="dark"] .gtb-shell,
-html[data-theme="dark"] .gtb-rightbar-root,
-html[data-theme="dark"] .gtb-shell,
-body[data-theme="dark"] .gtb-rightbar-root,
-body[data-theme="dark"] .gtb-shell,
-[data-theme="dark"] .gtb-rightbar-root,
-[data-theme="dark"] .gtb-shell,
-.dark .gtb-rightbar-root,
-.dark .gtb-shell {
+html[data-color-scheme="dark"] .gtb-rightbar-root:not([data-color-scheme="light"]),
+html[data-color-scheme="dark"] .gtb-rightbar-root:not([data-color-scheme="light"]) .gtb-shell,
+body[data-color-scheme="dark"] .gtb-rightbar-root:not([data-color-scheme="light"]),
+body[data-color-scheme="dark"] .gtb-rightbar-root:not([data-color-scheme="light"]) .gtb-shell,
+[data-color-scheme="dark"] .gtb-rightbar-root:not([data-color-scheme="light"]),
+[data-color-scheme="dark"] .gtb-rightbar-root:not([data-color-scheme="light"]) .gtb-shell,
+html[data-theme="dark"] .gtb-rightbar-root:not([data-color-scheme="light"]),
+html[data-theme="dark"] .gtb-rightbar-root:not([data-color-scheme="light"]) .gtb-shell,
+body[data-theme="dark"] .gtb-rightbar-root:not([data-color-scheme="light"]),
+body[data-theme="dark"] .gtb-rightbar-root:not([data-color-scheme="light"]) .gtb-shell,
+[data-theme="dark"] .gtb-rightbar-root:not([data-color-scheme="light"]),
+[data-theme="dark"] .gtb-rightbar-root:not([data-color-scheme="light"]) .gtb-shell,
+.dark .gtb-rightbar-root:not([data-color-scheme="light"]),
+.dark .gtb-rightbar-root:not([data-color-scheme="light"]) .gtb-shell {
   --gtb-bg: var(--cx-page-bg, #0f172a);
   --gtb-surface: var(--cx-page-surface, rgba(248, 250, 252, 0.04));
   --gtb-surface-hover: rgba(248, 250, 252, 0.075);
@@ -158,7 +158,7 @@ body[data-theme="dark"] .gtb-shell,
   :root:not([data-theme="light"]):not([data-color-scheme="light"]):not([data-cx-color-scheme="light"])
     .gtb-rightbar-root:not([data-color-scheme="light"]):not([data-cx-color-scheme="light"]),
   :root:not([data-theme="light"]):not([data-color-scheme="light"]):not([data-cx-color-scheme="light"])
-    .gtb-shell:not([data-color-scheme="light"]):not([data-cx-color-scheme="light"]) {
+    .gtb-rightbar-root:not([data-color-scheme="light"]):not([data-cx-color-scheme="light"]) .gtb-shell {
     --gtb-bg: var(--cx-page-bg, #0f172a);
     --gtb-surface: var(--cx-page-surface, rgba(248, 250, 252, 0.04));
     --gtb-surface-hover: rgba(248, 250, 252, 0.075);
@@ -1298,6 +1298,19 @@ body[data-theme="dark"] .gtb-shell,
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   color: var(--gtb-fg-muted);
+}
+
+.gtb-subagent-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 4px;
+  border-radius: var(--gtb-r-sm);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 15px;
+  font-variant-numeric: tabular-nums;
+  background: var(--gtb-accent-bg);
+  color: var(--gtb-accent-fg);
 }
 
 .gtb-filter-pill.is-active .gtb-pill-count,

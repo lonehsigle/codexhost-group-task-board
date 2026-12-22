@@ -76,15 +76,15 @@
 /* Standard explicit dark mode hooks (Shadow DOM + CH Web Light DOM data-cx-color-scheme) */
 :host([data-color-scheme="dark"]),
 :host([data-color-scheme="dark"]) .gtbp-wrap,
-:host([data-color-scheme="dark"]) .gtb-shell,
+:host([data-color-scheme="dark"]) .gtbp-wrap .gtb-shell,
 .gtbp-wrap[data-color-scheme="dark"],
 .gtbp-wrap[data-color-scheme="dark"] .gtb-shell,
 [data-cx-color-scheme="dark"] .gtbp-wrap:not([data-color-scheme="light"]),
-[data-cx-color-scheme="dark"] .gtb-shell:not([data-color-scheme="light"]),
+[data-cx-color-scheme="dark"] .gtbp-wrap:not([data-color-scheme="light"]) .gtb-shell,
 [data-color-scheme="dark"] .gtbp-wrap:not([data-color-scheme="light"]),
-[data-color-scheme="dark"] .gtb-shell:not([data-color-scheme="light"]),
+[data-color-scheme="dark"] .gtbp-wrap:not([data-color-scheme="light"]) .gtb-shell,
 [data-theme="dark"] .gtbp-wrap:not([data-color-scheme="light"]),
-[data-theme="dark"] .gtb-shell:not([data-color-scheme="light"]) {
+[data-theme="dark"] .gtbp-wrap:not([data-color-scheme="light"]) .gtb-shell {
   --gtb-bg: var(--cx-page-bg, #0f172a);
   --gtb-surface: var(--cx-page-surface, rgba(248, 250, 252, 0.04));
   --gtb-surface-hover: rgba(248, 250, 252, 0.075);
@@ -143,18 +143,18 @@
 }
 
 /* Legacy Chromium ancestor dark-mode fallback when host does not expose api.colorScheme */
-:host-context([data-cx-color-scheme="dark"]),
-:host-context([data-cx-color-scheme="dark"]) .gtbp-wrap,
-:host-context([data-cx-color-scheme="dark"]) .gtb-shell,
-:host-context([data-color-scheme="dark"]),
-:host-context([data-color-scheme="dark"]) .gtbp-wrap,
-:host-context([data-color-scheme="dark"]) .gtb-shell,
-:host-context([data-theme="dark"]),
-:host-context(.dark),
-:host-context([data-theme="dark"]) .gtbp-wrap,
-:host-context([data-theme="dark"]) .gtb-shell,
-:host-context(.dark) .gtbp-wrap,
-:host-context(.dark) .gtb-shell {
+:host-context([data-cx-color-scheme="dark"]):not([data-color-scheme="light"]),
+:host-context([data-cx-color-scheme="dark"]) .gtbp-wrap:not([data-color-scheme="light"]),
+:host-context([data-cx-color-scheme="dark"]) .gtbp-wrap:not([data-color-scheme="light"]) .gtb-shell,
+:host-context([data-color-scheme="dark"]):not([data-color-scheme="light"]),
+:host-context([data-color-scheme="dark"]) .gtbp-wrap:not([data-color-scheme="light"]),
+:host-context([data-color-scheme="dark"]) .gtbp-wrap:not([data-color-scheme="light"]) .gtb-shell,
+:host-context([data-theme="dark"]):not([data-color-scheme="light"]),
+:host-context(.dark):not([data-color-scheme="light"]),
+:host-context([data-theme="dark"]) .gtbp-wrap:not([data-color-scheme="light"]),
+:host-context([data-theme="dark"]) .gtbp-wrap:not([data-color-scheme="light"]) .gtb-shell,
+:host-context(.dark) .gtbp-wrap:not([data-color-scheme="light"]),
+:host-context(.dark) .gtbp-wrap:not([data-color-scheme="light"]) .gtb-shell {
   --gtb-bg: var(--cx-page-bg, #0f172a);
   --gtb-surface: var(--cx-page-surface, rgba(248, 250, 252, 0.04));
   --gtb-surface-hover: rgba(248, 250, 252, 0.075);
@@ -312,6 +312,12 @@
   flex-direction: column;
   gap: 16px;
   position: relative;
+}
+
+/* CH Web HostExtensionPageView already provides .stage padding (16px) and header chrome */
+.gtbp-wrap[data-host-target="web"] {
+  padding: 4px 4px 16px;
+  gap: 14px;
 }
 
 .gtbp-top {
@@ -487,8 +493,40 @@
 }
 
 @media (max-width: 780px) {
+  .gtbp-wrap {
+    padding: calc(12px + var(--dsh-frame-top-clearance, 0px)) 12px 20px;
+    gap: 12px;
+  }
+
+  .gtbp-wrap[data-host-target="web"] {
+    padding: 0 0 12px;
+  }
+
   .gtbp-main {
     grid-template-columns: 1fr;
+    gap: 12px;
+  }
+
+  .gtbp-sidebar {
+    max-height: 220px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  .gtbp-collab-toggle {
+    min-width: 0;
+    width: 100%;
+  }
+
+  .gtbp-top-actions {
+    width: 100%;
+  }
+}
+
+@media (pointer: coarse) {
+  .gtbp-nav-item {
+    min-height: 40px;
+    padding: 9px 12px;
   }
 }
 
@@ -1727,6 +1765,19 @@
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   color: var(--gtb-fg-muted);
+}
+
+.gtb-subagent-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 4px;
+  border-radius: var(--gtb-r-sm);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 15px;
+  font-variant-numeric: tabular-nums;
+  background: var(--gtb-accent-bg);
+  color: var(--gtb-accent-fg);
 }
 
 .gtb-filter-pill.is-active .gtb-pill-count,

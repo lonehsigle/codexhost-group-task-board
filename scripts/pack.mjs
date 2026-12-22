@@ -10,6 +10,7 @@ const distDir = path.join(root, "dist");
 const pkgDir = path.join(distDir, "package");
 
 const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/u;
+const PERMISSION_RE = /^[a-z][a-z0-9-]*(?::[a-z][a-z0-9-]*)*$/u;
 const RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]) *(?:\.|$)/iu;
 const ALLOWED_PACKAGE_SUFFIX_RE =
   /\.(?:js|mjs|cjs|css|json|png|jpe?g|webp|gif|woff2|md|txt|svg|ts|tsx|ya?ml)$/iu;
@@ -169,7 +170,24 @@ function validateManifestAndPackage() {
     }
   }
 
-  // Validate surface entries against CodexHost v0.49 hostExtensionManifestV2Schema.
+  // Validate optional permissions against CodexHost v0.50–v0.55+ hostExtensionManifestV2Schema.
+  if (manifest.permissions !== undefined) {
+    assertCondition(
+      Array.isArray(manifest.permissions) && manifest.permissions.length <= 16,
+      "manifest.permissions must be an array of at most 16 entries",
+    );
+    const seenPerms = new Set();
+    for (const perm of manifest.permissions) {
+      assertCondition(
+        typeof perm === "string" && perm.length >= 1 && perm.length <= 128 && PERMISSION_RE.test(perm),
+        `Invalid manifest permission: ${perm}`,
+      );
+      assertCondition(!seenPerms.has(perm), `Duplicate manifest permission: ${perm}`);
+      seenPerms.add(perm);
+    }
+  }
+
+  // Validate surface entries against CodexHost v0.55 hostExtensionManifestV2Schema.
   const frontendEntries = [];
   if (manifest.web) {
     assertCondition(manifest.web.apiVersion === 1, "manifest.web.apiVersion must be 1");
@@ -354,5 +372,5 @@ assertCondition(zipSize > 0 && zipSize <= MAX_ZIP_BYTES, `Packed zip size out of
 const sha256 = createHash("sha256").update(zipBuf).digest("hex");
 const iconSize = statSync(path.join(pkgDir, manifest.icon)).size;
 console.log(
-  `Packed ${zipPath} (${zipSize} bytes, ${fileCount} files / ${totalBytes} unpacked bytes, icon ${iconSize} bytes, sha256 ${sha256}, v0.49 schema OK)`,
+  `Packed ${zipPath} (${zipSize} bytes, ${fileCount} files / ${totalBytes} unpacked bytes, icon ${iconSize} bytes, sha256 ${sha256}, v0.55 schema OK)`,
 );

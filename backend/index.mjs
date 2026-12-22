@@ -9,6 +9,7 @@ import {
 import { HostGroupBridge } from "./host-bridge.mjs";
 import { getMcpToolDefinitions, McpTaskServer } from "./mcp-server.mjs";
 import {
+  extractRoomCandidateCwds,
   extractRoomIdFromRef,
   findGroupRoomBySessionRef,
   formatMemberLabel,
@@ -1051,16 +1052,26 @@ export async function activate(ctx) {
     const rawPath = typeof params.path === "string" ? params.path.trim() : "";
     if (!rawPath) throw new Error("path is required");
     const scopeId = typeof params.scopeId === "string" ? params.scopeId.trim() : "";
+    const taskId = typeof params.taskId === "string" ? params.taskId.trim() : "";
     let defaultCwd = null;
     const fallbackCwds = [];
     if (scopeId) {
       const room = await getGroupRoom(hostDataDir, scopeId).catch(() => null);
       if (room?.defaultCwd) defaultCwd = room.defaultCwd;
-      if (room?.projectlessWorkspace?.outputDirectory) {
-        fallbackCwds.push(room.projectlessWorkspace.outputDirectory);
+      if (room && taskId) {
+        const board = await store.getBoard(scopeId).catch(() => null);
+        const task = board?.tasks?.find((t) => t.id === taskId) ?? null;
+        if (task?.assigneeMemberId) {
+          const assigneeMember = room.members.find(
+            (m) => m.memberId === task.assigneeMemberId && m.status !== "removed" && !m.isRemote,
+          );
+          if (assigneeMember?.cwd) fallbackCwds.push(assigneeMember.cwd);
+        }
       }
-      if (room?.projectlessWorkspace?.workspaceRoot) {
-        fallbackCwds.push(room.projectlessWorkspace.workspaceRoot);
+      for (const candidate of extractRoomCandidateCwds(room)) {
+        if (candidate !== defaultCwd && !fallbackCwds.includes(candidate)) {
+          fallbackCwds.push(candidate);
+        }
       }
     }
     const preview = await previewArtifact({
@@ -1071,6 +1082,19 @@ export async function activate(ctx) {
       fallbackCwds,
     });
     return toJsonSafe(preview);
+  });
+
+  /**
+   * Focus and navigate the standalone CodexHost Desktop Shell window in-place via
+   * CodexHost v0.55+ `ctx.windows.showHost("/?session=..." | "/?room=...")`.
+   */
+  registerHandler("host.navigate", async (rawParams) => {
+    const params = rawParams && typeof rawParams === "object" ? rawParams : {};
+    const res = await bridge.openHostRoute({
+      threadId: typeof params.threadId === "string" ? params.threadId : null,
+      roomId: typeof params.roomId === "string" ? params.roomId : null,
+    });
+    return toJsonSafe(res);
   });
 
   /** Post a 0-token non-waking system notice (`notice: true`) with the compact @-free task brief. */

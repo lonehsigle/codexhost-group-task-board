@@ -16,6 +16,35 @@ const ACTIVITY_CACHE_TTL_MS = 1_200;
 // Strictly below CodexHost v0.49+ backend IPC harness lane ceiling (16 concurrent requests).
 const MAX_CONCURRENT_HARNESS_DESCRIBES = 8;
 
+const MAX_HOST_ROUTE_LENGTH = 2_048;
+
+/**
+ * Construct a CodexHost v0.55+ `ctx.windows.showHost(route)` in-page navigation route.
+ * Strictly allows root-relative `/?session=...` or `/?room=...` without control chars,
+ * whitespace, backslashes, or `token` query params.
+ */
+export function buildSafeHostRoute({ threadId = null, roomId = null } = {}) {
+  const cleanThread = typeof threadId === "string" ? threadId.trim() : "";
+  if (cleanThread) {
+    if (/[\x00-\x1f\x7f\s\\]/u.test(cleanThread)) {
+      throw new Error("Invalid threadId for host navigation.");
+    }
+    const route = `/?session=${encodeURIComponent(cleanThread)}`;
+    if (route.length > MAX_HOST_ROUTE_LENGTH) {
+      throw new Error("Host navigation route exceeds maximum length.");
+    }
+    return route;
+  }
+  const cleanRoom = typeof roomId === "string" ? roomId.trim() : "";
+  if (cleanRoom) {
+    if (!UUID_RE.test(cleanRoom)) {
+      throw new Error("A valid Group Chat roomId (UUID) is required for host room navigation.");
+    }
+    return `/?room=${encodeURIComponent(cleanRoom)}`;
+  }
+  throw new Error("Provide threadId or roomId for host navigation.");
+}
+
 function withTimeout(promise, ms) {
   let timer = null;
   const timeoutPromise = new Promise((_, reject) => {
@@ -168,8 +197,32 @@ export class HostGroupBridge {
       available: creds !== null,
       endpoint: creds?.endpoint ?? null,
       hasActivityApi: typeof this.#ctx?.activity?.read === "function",
+      hasWatchUnreadApi: typeof this.#ctx?.activity?.watchUnread === "function",
+      hasNotificationsApi: typeof this.#ctx?.notifications?.subscribe === "function",
       hasHarnessApi: typeof this.#ctx?.harnesses?.describe === "function",
+      canOpenHostRoute:
+        this.#ctx?.windows?.available === true &&
+        typeof this.#ctx?.windows?.showHost === "function",
     };
+  }
+
+  /**
+   * Focus and navigate the standalone CodexHost Desktop Shell in-place (v0.55+ PR #2313).
+   * Safe no-op error when standalone Desktop Shell is unavailable.
+   */
+  async openHostRoute({ threadId = null, roomId = null } = {}) {
+    if (
+      this.#ctx?.windows?.available !== true ||
+      typeof this.#ctx?.windows?.showHost !== "function"
+    ) {
+      throw new Error("Host in-place navigation is unavailable on this CodexHost target.");
+    }
+    const route = buildSafeHostRoute({ threadId, roomId });
+    await withTimeout(
+      Promise.resolve().then(() => this.#ctx.windows.showHost(route)),
+      HOST_SERVICE_TIMEOUT_MS,
+    );
+    return { navigated: true, route };
   }
 
   /** Read `ctx.activity.read()` with a short TTL cache so concurrent polls never hit Host IPC limits. */
@@ -198,7 +251,12 @@ export class HostGroupBridge {
     return this.#activityInflight;
   }
 
-  /** Build a `threadId -> { state, pendingKind, updatedAt }` live status index from `ctx.activity`. */
+  /**
+   * Build a `threadId -> { state, pendingKind, updatedAt, harnessName, activeSubagents }`
+   * live status index from `ctx.activity`. Aggregates CodexHost v0.52+ native subagent
+   * sessions (`parentThreadId`, `agentNickname`, `agentRole`) onto their parent thread so
+   * member busy/waiting status reflects running child subagents accurately.
+   */
   async getThreadRuntimeMap() {
     const snapshot = await this.readActivitySnapshot();
     const map = new Map();
@@ -220,19 +278,87 @@ export class HostGroupBridge {
       }
     }
 
+    const subagentsByParent = new Map();
     if (Array.isArray(snapshot.sessions)) {
       for (const session of snapshot.sessions) {
         if (!session || typeof session.threadId !== "string") continue;
         const pending =
           session.state === "waiting" ? latestPendingByThread.get(session.threadId)?.kind ?? "approval" : null;
+        const parentThreadId =
+          typeof session.parentThreadId === "string" && session.parentThreadId.trim()
+            ? session.parentThreadId.trim()
+            : null;
+        const agentNickname =
+          typeof session.agentNickname === "string" && session.agentNickname.trim()
+            ? session.agentNickname.trim()
+            : null;
+        const agentRole =
+          typeof session.agentRole === "string" && session.agentRole.trim()
+            ? session.agentRole.trim()
+            : null;
         map.set(session.threadId, {
           state: session.state || "idle",
           pendingKind: pending,
           updatedAt: typeof session.updatedAt === "number" ? session.updatedAt : null,
           harnessName: session.harness?.name ?? null,
+          parentThreadId,
+          agentNickname,
+          agentRole,
+          activeSubagents: [],
+        });
+
+        if (
+          parentThreadId &&
+          parentThreadId !== session.threadId &&
+          (session.state === "running" || session.state === "waiting")
+        ) {
+          let list = subagentsByParent.get(parentThreadId);
+          if (!list) {
+            list = [];
+            subagentsByParent.set(parentThreadId, list);
+          }
+          if (list.length < 16) {
+            list.push({
+              threadId: session.threadId,
+              title: typeof session.title === "string" ? session.title.trim() : "",
+              nickname: agentNickname,
+              role: agentRole,
+              state: session.state,
+              pendingKind: pending,
+            });
+          }
+        }
+      }
+    }
+
+    // Attach active subagents onto parent entries (creating synthetic parent runtime entries if needed).
+    for (const [parentThreadId, subagents] of subagentsByParent.entries()) {
+      const hasWaitingSub = subagents.find((s) => s.state === "waiting") ?? null;
+      const existing = map.get(parentThreadId);
+      if (existing) {
+        existing.activeSubagents = subagents;
+        if (existing.state !== "waiting") {
+          if (hasWaitingSub) {
+            existing.state = "waiting";
+            existing.pendingKind = existing.pendingKind ?? hasWaitingSub.pendingKind ?? "approval";
+          } else if (existing.state !== "running") {
+            existing.state = "running";
+          }
+        }
+      } else {
+        map.set(parentThreadId, {
+          state: hasWaitingSub ? "waiting" : "running",
+          pendingKind: hasWaitingSub ? hasWaitingSub.pendingKind ?? "approval" : null,
+          updatedAt: null,
+          harnessName: null,
+          parentThreadId: null,
+          agentNickname: null,
+          agentRole: null,
+          activeSubagents: subagents,
         });
       }
     }
+
     return map;
   }
 
@@ -269,10 +395,13 @@ export class HostGroupBridge {
     return pending;
   }
 
-  /** Enrich a normalized room's members with live runtime state and harness labels. */
+  /** Enrich a normalized room's members with live runtime state, subagents, pending wakes, and harness labels. */
   async enrichRoom(room, runtimeMapOverride = null) {
     if (!room) return null;
     const runtimeMap = runtimeMapOverride ?? (await this.getThreadRuntimeMap());
+    const pendingWakeIds = new Set(
+      Array.isArray(room.pendingWakes) ? room.pendingWakes.map((w) => w?.memberId).filter(Boolean) : [],
+    );
     const members = await Promise.all(
       room.members.map(async (member) => {
         // Skip local activity matching for remote Peer members to avoid cross-host threadId collisions.
@@ -282,20 +411,26 @@ export class HostGroupBridge {
           const described = await this.describeHarness(member.harnessId);
           harnessName = described?.name ?? null;
         }
+        const activeSubagents = Array.isArray(runtime?.activeSubagents) ? runtime.activeSubagents : [];
         return {
           ...member,
           harnessName,
           runtimeState: runtime?.state ?? "idle",
           pendingKind: runtime?.pendingKind ?? null,
+          activeSubagents,
+          activeSubagentCount: activeSubagents.length,
+          hasPendingWake: pendingWakeIds.has(member.memberId),
         };
       }),
     );
     let runningMembersCount = 0;
     let waitingMembersCount = 0;
+    let activeSubagentsCount = 0;
     for (const m of members) {
       if (m.status === "removed") continue;
       if (m.runtimeState === "running") runningMembersCount += 1;
       else if (m.runtimeState === "waiting") waitingMembersCount += 1;
+      activeSubagentsCount += m.activeSubagentCount ?? 0;
     }
     return {
       ...room,
@@ -303,6 +438,7 @@ export class HostGroupBridge {
       liveActivity: {
         runningCount: runningMembersCount,
         waitingCount: waitingMembersCount,
+        subagentCount: activeSubagentsCount,
       },
     };
   }

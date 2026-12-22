@@ -269,6 +269,7 @@ export function mountTaskBoardView({
   allowScopeSwitch = true,
   onBoardChanged = null,
   onNavigateThread = null,
+  onNavigateRoom = null,
   onTitleChange = null,
   onAutoCollabChange = null,
 }) {
@@ -482,7 +483,7 @@ export function mountTaskBoardView({
     const memberSig = (room.members ?? [])
       .map(
         (m) =>
-          `${m.memberId}:${m.displayName}:${m.threadId ?? ""}:${m.status}:${m.runtimeState ?? ""}:${m.isLeader ? 1 : 0}`,
+          `${m.memberId}:${m.displayName}:${m.threadId ?? ""}:${m.status}:${m.runtimeState ?? ""}:${m.activeSubagentCount ?? 0}:${m.hasPendingWake ? 1 : 0}:${m.isLeader ? 1 : 0}`,
       )
       .join(",");
     return `${room.roomId}|${room.title ?? ""}|${room.rosterVersion}|${room.formerSeatHistoryVersion ?? 0}|${room.memoryVersion}|${room.relayPaused ? 1 : 0}|${room.leaderMemberId ?? ""}|${memberSig}`;
@@ -866,6 +867,11 @@ export function mountTaskBoardView({
         ? `<span class="gtb-hud-pill is-ok"><span class="gtb-status-dot is-done"></span>${escapeHtml(t("header.memorySynced", { version: mem.version }))}</span>`
         : "";
 
+    const openRoomBtn =
+      onNavigateRoom && room.roomId
+        ? `<button type="button" class="gtb-hud-action" data-gtb-open-room="${escapeHtml(room.roomId)}">${escapeHtml(t("hud.openRoomInHost"))}</button>`
+        : "";
+
     const workloadMap = computeMemberWorkloadMap();
 
     const rosterHtml =
@@ -878,6 +884,15 @@ export function mountTaskBoardView({
               .map((m) => {
                 const color = resolveMemberAccentColor(m.accentColor, m.displayName);
                 const wl = workloadMap.get(m.memberId) ?? { open: 0, inProgress: 0, queued: 0 };
+                const subCount = Number(m.activeSubagentCount) || 0;
+                const subNames = Array.isArray(m.activeSubagents)
+                  ? m.activeSubagents
+                      .map((s) => {
+                        const label = s.nickname || s.title || s.threadId;
+                        return s.role ? `${label} (${s.role})` : label;
+                      })
+                      .filter(Boolean)
+                  : [];
                 const rtClass =
                   m.runtimeState === "running"
                     ? " is-working"
@@ -892,8 +907,13 @@ export function mountTaskBoardView({
                       : m.status === "muted"
                         ? t("hud.memberMuted")
                         : t("hud.memberIdle");
+                const subDesc =
+                  subCount > 0
+                    ? `${t("hud.subagentsBadge", { count: subCount })}${subNames.length > 0 ? `: ${subNames.join(", ")}` : ""}`
+                    : "";
                 const extraDesc = [
                   statusDesc,
+                  subDesc,
                   state.autoDispatchOnIdle && wl.queued > 0 ? t("hud.queuedBadge", { count: wl.queued }) : "",
                   m.note || m.roleName || "",
                 ]
@@ -908,6 +928,7 @@ export function mountTaskBoardView({
                   <span class="gtb-member-name">${escapeHtml(m.displayName)}</span>
                   ${m.runtimeState === "running" ? '<span class="gtb-rt-dot is-running"></span>' : ""}
                   ${m.runtimeState === "waiting" ? '<span class="gtb-rt-dot is-waiting"></span>' : ""}
+                  ${subCount > 0 ? `<span class="gtb-subagent-badge" title="${escapeHtml(subDesc)}">+${subCount}</span>` : ""}
                   ${wl.open > 0 ? `<span class="gtb-pill-count">${wl.open}</span>` : ""}
                   ${navBtn}
                 </button>`;
@@ -923,6 +944,7 @@ export function mountTaskBoardView({
           ${relayPill}
           ${queuedPill}
           ${memBtn}
+          ${openRoomBtn}
         </div>
         ${rosterHtml}
       </div>
@@ -1150,6 +1172,7 @@ export function mountTaskBoardView({
     try {
       const data = await invoke("artifact.preview", {
         scopeId: state.scopeId,
+        taskId: task.id,
         path: targetPath,
         kind: overridePath ? null : artifact.kind,
         label: targetLabel,
@@ -2256,7 +2279,7 @@ export function mountTaskBoardView({
         <div class="gtb-summary-bar">
           <div class="gtb-summary-left">
             <span class="gtb-summary-counts">${escapeHtml(t("summary.counts", state.counts))}</span>
-            <span class="gtb-summary-version">v${state.board.boardVersion}</span>
+            <span class="gtb-summary-version">v${state.board?.boardVersion ?? 0}</span>
           </div>
           <div class="gtb-summary-right">
             ${
@@ -2552,6 +2575,16 @@ export function mountTaskBoardView({
         const threadId = el.getAttribute("data-gtb-open-thread");
         if (threadId && onNavigateThread) {
           void Promise.resolve(onNavigateThread(threadId)).catch(() => undefined);
+        }
+      });
+    }
+
+    for (const el of root.querySelectorAll("[data-gtb-open-room]")) {
+      el.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const roomId = el.getAttribute("data-gtb-open-room");
+        if (roomId && onNavigateRoom) {
+          void Promise.resolve(onNavigateRoom(roomId)).catch(() => undefined);
         }
       });
     }

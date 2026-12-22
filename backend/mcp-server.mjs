@@ -33,7 +33,7 @@ import {
 
 const SERVER_INFO = {
   name: "codexhost-group-task-board",
-  version: "1.6.0",
+  version: "1.7.0",
 };
 const EXPECTED_REVISION = {
   type: "integer",
@@ -905,6 +905,8 @@ export class McpTaskServer {
               if (m.runtimeState === "running") flags.push("working");
               else if (m.runtimeState === "waiting") flags.push(`waiting:${m.pendingKind || "human"}`);
               else flags.push("idle");
+              if ((m.activeSubagentCount ?? 0) > 0) flags.push(`subagents:${m.activeSubagentCount}`);
+              if (m.hasPendingWake) flags.push("wake_queued");
               if (wl.inProgressCount > 0) flags.push(`in_progress:${wl.inProgressCount}`);
               if (autoCollabEnabled && wl.queuedCount > 0) flags.push(`queued:${wl.queuedCount}`);
               else if (wl.todoCount > 0) flags.push(`todo:${wl.todoCount}`);

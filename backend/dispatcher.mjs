@@ -28,6 +28,7 @@ export function listIdleCandidates(room, excludeMemberId = null) {
       (m) =>
         m.status === "active" &&
         !m.isRemote &&
+        !m.hasPendingWake &&
         (m.runtimeState ?? "idle") === "idle" &&
         m.memberId !== excludeMemberId,
     )
@@ -205,7 +206,7 @@ export function evaluateDispatchReadiness({
       idleCandidates: listIdleCandidates(room, effectiveTarget.memberId),
     };
   }
-  if (effectiveTarget.runtimeState === "running") {
+  if (effectiveTarget.runtimeState === "running" || effectiveTarget.hasPendingWake === true) {
     return {
       canDispatchNow: false,
       queueReason: "member_busy",

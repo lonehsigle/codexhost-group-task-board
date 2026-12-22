@@ -1,6 +1,6 @@
 # Group Task Board (MCP) — CodexHost 群聊任务协同看板插件
 
-面向 [CodexHost](https://github.com/BytePioneer-AI/codex-host) 多 Agent 群聊（兼容 v0.37 至最新 v0.49+，含领队模式、共享群记忆、私聊密语可见性隔离、无项目工作区、成员会话重置/重绑、实时群聊推送、Slim `<codexhost_group>` 信封与右侧工作区栏）的独立统一 Host 扩展（`manifestVersion: 2`，支持 **Codex Desktop** 与 **CH Web**），零第三方依赖、零侵入主干代码。
+面向 [CodexHost](https://github.com/BytePioneer-AI/codex-host) 多 Agent 群聊（兼容 v0.37 至最新 v0.55+，含领队模式、原生子智能体运行态、交互式问答回执、共享群记忆、私聊密语可见性隔离、无项目工作区、成员独立 Worktree、会话重置/重绑、实时群聊推送、Slim `<codexhost_group>` 信封与右侧工作区栏）的独立统一 Host 扩展（`manifestVersion: 2`，支持 **Codex Desktop** 与 **CH Web**），零第三方依赖、零侵入主干代码。
 
 将多 Agent 群聊中的**过程流（消息时间线）**与**执行状态面（共享任务看板）**彻底解耦——显著降低人类审阅的信息密度占用，并通过标准本地 **MCP Server** 与官方本机群聊接口让人类和所有群成员 Agent 实时共享任务归属、串行依赖、阻塞卡点与交付产物。
 
@@ -9,6 +9,13 @@
 | 群聊右侧工作区栏原地任务看板 | 任务详情与 Markdown 预览 / 关联产物 | 跨端多群指挥台与 MCP 一键接入 |
 | --- | --- | --- |
 | ![群聊右侧栏任务看板](assets/screenshot-sidebar.png) | ![任务详情与产物](assets/screenshot-detail.png) | ![跨群指挥台与 MCP 接入](assets/screenshot-page.png) |
+
+## v1.7.0 适配最新版 CodexHost (v0.50–v0.55.0，兼容 v0.45–v0.55+)
+
+- **原生子智能体（Subagent）活动态聚合与防过早派发**：接入 CodexHost v0.52+ `ctx.activity.read()` 的 `parentThreadId` / `agentNickname` / `agentRole` 身份信息，自动将成员派发出的活跃子智能体聚合到父成员运行态（父 Turn 结束但子代理仍在运行/等待审批时准确保持忙/待审批态，前端成员胶囊展示 `+N` 子代理徽章与角色详情，MCP `group_room_context` 同步呈现 `subagents:N`）；同时感知群聊 `pendingWakes`，避免自动派发器向宿主待唤醒队列中的成员重复发 `@`。
+- **v0.50+ 群交互式问答回执与多 Worktree 工作区回退**：`readGroupMessages` 完整解析 `interactionAnswer` 问题卡片回执并生成可读摘要（防止来源消息摘录与「从群消息建单」空白），同时解析 `avatar`、`pendingWakes`、`steeredSeqs`、`triggerSeq`、`mentionAll`；`cwd` 群聊定位与 `artifact.preview` 相对路径预览自动纳入任务负责人与群成员的独立 `member.cwd`（Worktree / `cwdPinned`）。
+- **Desktop Shell 免刷新原地导航（`ctx.windows.showHost`）**：后端新增 `host.navigate` RPC 与安全路由构造器（严格限定 `/?session=...` / `/?room=...`），在独立管理页（`page`）自动作为成员「过程 ↗」与群看板「打开群聊 ↗」的页内免刷新跳转能力，并探测暴露 `hasWatchUnreadApi` / `hasNotificationsApi` / `canOpenHostRoute`。
+- **反色主题嵌套修复与 CH Web / 移动端布局精修**：彻底修复操作系统深色 + CodexHost 显式亮色（`data-cx-color-scheme="light"` / `data-color-scheme="light"`）时内部 `.gtb-shell` 被误覆写为暗色的 CSS 优先级缺陷；收敛 CH Web 独立页（`data-host-target="web"`）双重外边距，增强 `<780px` 与触控设备（`pointer: coarse`）响应式排版；`scripts/pack.mjs` 门禁同步对齐 CodexHost v0.55.0 官方 `hostExtensionManifestV2Schema`（含可选 `permissions` 校验）。
 
 ## v1.6.0 适配最新版 CodexHost (v0.49.0，兼容 v0.45–v0.49+)
 
@@ -80,7 +87,7 @@
 ## 安装方式
 
 1. **从插件市场安装**：在 CodexHost Web「插件」中心或 Desktop「设置 → 插件」搜索 **群聊任务协同看板 (MCP)** 一键安装。
-2. **手动导入**。使用本地构建的 `dist/group-task-board-v1.6.0.zip` 或从 [Releases](https://github.com/lonehsigle/codexhost-group-task-board/releases/latest) 下载已发布的插件 ZIP，在插件中心选择「导入插件」，核对版本并启用。
+2. **手动导入**。使用本地构建的 `dist/group-task-board-v1.7.0.zip` 或从 [Releases](https://github.com/lonehsigle/codexhost-group-task-board/releases/latest) 下载已发布的插件 ZIP，在插件中心选择「导入插件」，核对版本并启用。
 
 ## MCP 接入方式
 
@@ -117,7 +124,7 @@
 
 ```bash
 npm test      # 运行存储、群聊解析、产物预览、官方桥接、双模式开关、空闲自动派发、MCP 工具与后端 RPC 全套单测
-npm run pack  # 静态安全校验、v0.49 Schema 审计并打包 dist/package/ 与 dist/group-task-board-v1.6.0.zip
+npm run pack  # 静态安全校验、v0.55 Schema 审计并打包 dist/package/ 与 dist/group-task-board-v1.7.0.zip
 ```
 
 ## 开源许可
