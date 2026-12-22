@@ -173,7 +173,7 @@ test("rooms.mjs parses v0.37+ Group Chat metadata, Leader Mode, messages JSONL, 
     assert.equal(bySessionThread?.room.roomId, ROOM_ID);
     assert.equal(bySessionThread?.member?.memberId, ALICE_ID);
 
-    // Regression: relayHopLimit=0 falls back to positive maxAgentHops
+    // relayHopLimit=0 is the Host's "unlimited"; maxAgentHops is only a legacy placeholder then
     await writeFile(
       path.join(groupsDir, `${ROOM_ID_2}.json`),
       JSON.stringify({
@@ -197,7 +197,7 @@ test("rooms.mjs parses v0.37+ Group Chat metadata, Leader Mode, messages JSONL, 
     );
     const reloadedRooms = await listGroupRooms(hostDataDir);
     const docsRoom = reloadedRooms.find((r) => r.roomId === ROOM_ID_2);
-    assert.equal(docsRoom?.maxAgentHops, 20);
+    assert.equal(docsRoom?.maxAgentHops, 0);
     assert.equal(docsRoom?.members[0]?.displayName, "Carol Writer");
 
     // Smart room resolution via slim <codexhost_group room="..." you="...">

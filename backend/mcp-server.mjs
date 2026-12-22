@@ -33,7 +33,7 @@ import {
 
 const SERVER_INFO = {
   name: "codexhost-group-task-board",
-  version: "1.7.1",
+  version: "1.8.0",
 };
 const EXPECTED_REVISION = {
   type: "integer",
@@ -762,7 +762,7 @@ export class McpTaskServer {
           const leader = getRoomLeader(room);
           const activeMembers = room.members.filter((m) => m.status !== "removed");
           const idleMembersCount = activeMembers.filter(
-            (m) => m.status === "active" && (m.runtimeState ?? "idle") === "idle",
+            (m) => m.status === "active" && !m.hasPendingWake && (m.runtimeState ?? "idle") === "idle",
           ).length;
           return {
             roomId: room.roomId,
@@ -797,6 +797,8 @@ export class McpTaskServer {
               harnessId: m.harnessId,
               runtimeState: m.runtimeState ?? "idle",
               pendingKind: m.pendingKind ?? null,
+              hasPendingWake: m.hasPendingWake === true,
+              lastTurnFailed: m.lastTurnFailed === true,
             })),
           };
         }),
@@ -907,6 +909,7 @@ export class McpTaskServer {
               else flags.push("idle");
               if ((m.activeSubagentCount ?? 0) > 0) flags.push(`subagents:${m.activeSubagentCount}`);
               if (m.hasPendingWake) flags.push("wake_queued");
+              if (m.lastTurnFailed) flags.push("last_turn_failed");
               if (wl.inProgressCount > 0) flags.push(`in_progress:${wl.inProgressCount}`);
               if (autoCollabEnabled && wl.queuedCount > 0) flags.push(`queued:${wl.queuedCount}`);
               else if (wl.todoCount > 0) flags.push(`todo:${wl.todoCount}`);

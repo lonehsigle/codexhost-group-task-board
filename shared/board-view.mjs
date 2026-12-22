@@ -489,7 +489,7 @@ export function mountTaskBoardView({
     const memberSig = (room.members ?? [])
       .map(
         (m) =>
-          `${m.memberId}:${m.displayName}:${m.threadId ?? ""}:${m.status}:${m.runtimeState ?? ""}:${m.activeSubagentCount ?? 0}:${m.hasPendingWake ? 1 : 0}:${m.isLeader ? 1 : 0}`,
+          `${m.memberId}:${m.displayName}:${m.threadId ?? ""}:${m.status}:${m.runtimeState ?? ""}:${m.activeSubagentCount ?? 0}:${m.hasPendingWake ? 1 : 0}:${m.lastTurnFailed ? 1 : 0}:${m.isLeader ? 1 : 0}`,
       )
       .join(",");
     return `${room.roomId}|${room.title ?? ""}|${room.rosterVersion}|${room.formerSeatHistoryVersion ?? 0}|${room.memoryVersion}|${room.relayPaused ? 1 : 0}|${room.leaderMemberId ?? ""}|${memberSig}`;
@@ -920,6 +920,8 @@ export function mountTaskBoardView({
                 const extraDesc = [
                   statusDesc,
                   subDesc,
+                  m.hasPendingWake ? t("hud.memberWakeQueued") : "",
+                  m.lastTurnFailed ? t("hud.memberLastTurnFailed") : "",
                   state.autoDispatchOnIdle && wl.queued > 0 ? t("hud.queuedBadge", { count: wl.queued }) : "",
                   m.note || m.roleName || "",
                 ]

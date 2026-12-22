@@ -52,6 +52,36 @@ export function stripGroupMentionLinks(text) {
   });
 }
 
+/**
+ * Remove every way free text could address a teammate once posted or quoted in Group Chat:
+ * `group-member://` links, and `@Name` / `@!Name` (the Host turns the latter into an urgent
+ * same-turn steer even in human messages). Matching mirrors CodexHost's
+ * `canonicalizeAgentGroupMentions`, so e-mails and package names are left alone.
+ */
+export function neutralizeMentions(text, room = null) {
+  if (typeof text !== "string" || !text) return "";
+  const plain = text.replace(GROUP_MEMBER_MENTION_LINK_RE, (_full, label) =>
+    String(label).trim().replace(/^!/u, ""),
+  );
+  if (!/[@＠]/u.test(plain)) return plain;
+  const names = new Set(["all", "所有人"]);
+  for (const member of room?.members ?? []) {
+    for (const name of [member.displayName, member.handle]) {
+      if (typeof name === "string" && name.trim()) names.add(name.trim());
+    }
+  }
+  const alternatives = [...names]
+    .sort((a, b) => b.length - a.length)
+    .map((name) => {
+      const escaped = name.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+      return /[A-Za-z0-9_/-]$/u.test(name) ? `${escaped}(?![A-Za-z0-9_/-])` : escaped;
+    });
+  return plain.replace(
+    new RegExp(`(?<![A-Za-z0-9_+./@＠-])[@＠]!?(${alternatives.join("|")})(?!\\.[\\p{L}\\p{N}])`, "giu"),
+    "$1",
+  );
+}
+
 function sanitizeMentionLabel(label) {
   const cleaned = String(label ?? "")
     .trim()
@@ -223,14 +253,9 @@ function normalizeRoom(raw, expectedId) {
     raw.unmentionedMemberId.trim()
       ? raw.unmentionedMemberId.trim()
       : null;
-  const rawMaxHops =
-    Number.isInteger(raw.relayHopLimit) && raw.relayHopLimit > 0
-      ? raw.relayHopLimit
-      : Number.isInteger(raw.maxAgentHops) && raw.maxAgentHops > 0
-        ? raw.maxAgentHops
-        : Number.isInteger(raw.relayHopLimit)
-          ? raw.relayHopLimit
-          : 10;
+  // Same as CodexHost `resolveGroupMaxAgentHops`: `relayHopLimit` wins and 0 means unlimited
+  // (`maxAgentHops` is then only a placeholder for older readers).
+  const rawMaxHops = [raw.relayHopLimit, raw.maxAgentHops].find(Number.isInteger) ?? 10;
   const memoryMaxBytes =
     Number.isInteger(raw.memoryMaxBytes) && raw.memoryMaxBytes >= 1024
       ? raw.memoryMaxBytes
@@ -930,6 +955,59 @@ export async function readGroupMessages(hostDataDir, roomId, options = {}) {
   }
   messageQueryCache.set(cacheKey, result);
   return result;
+}
+
+// An idle member is woken within moments; an older undelivered mention was cancelled or dropped.
+const PENDING_WAKE_IDLE_MAX_AGE_MS = 2 * 60_000;
+
+/**
+ * Infer which members have a wake queued in the Host. CodexHost keeps `pendingWakes` in memory
+ * and strips it before saving the room, so derive it from public evidence: messages addressed to
+ * a member after its `lastDeliveredSeq`, minus those the Host never turns into a wake.
+ * `isBusy(member)` tells whether the member is still occupied, i.e. an old mention may be queued.
+ */
+export async function derivePendingWakeMemberIds(hostDataDir, room, isBusy = () => false) {
+  const pending = new Set((room?.pendingWakes ?? []).map((wake) => wake.memberId));
+  const candidates = (room?.members ?? []).filter(
+    (m) => m.status === "active" && !m.isRemote && m.lastDeliveredSeq < room.lastSeq,
+  );
+  if (candidates.length === 0) return pending;
+  const { messages } = await readGroupMessages(hostDataDir, room.roomId, { limit: 100 });
+  const defaultTargets = (member) =>
+    room.unmentionedMemberId
+      ? room.unmentionedMemberId === member.memberId
+      : room.unmentionedPolicy === "all" ||
+        (room.unmentionedPolicy === "last_speaker" && room.lastSpeakerMemberId === member.memberId);
+  const now = Date.now();
+
+  for (const member of candidates) {
+    const busy = isBusy(member);
+    const queued = messages.some((msg) => {
+      if (msg.seq <= Math.max(member.lastDeliveredSeq, member.joinedAtSeq)) return false;
+      if (msg.senderType === "system" || msg.senderMemberId === member.memberId) return false;
+      if (member.steeredSeqs.includes(msg.seq)) return false;
+      if (msg.visibleToMemberIds && !msg.visibleToMemberIds.includes(member.memberId)) return false;
+      if (!busy && now - (Date.parse(msg.createdAt) || 0) > PENDING_WAKE_IDLE_MAX_AGE_MS) return false;
+      const mentioned = msg.mentionAll || msg.mentionedMemberIds.includes(member.memberId);
+      if (msg.senderType === "user") {
+        return (
+          mentioned ||
+          (msg.mentionedMemberIds.length === 0 && msg.replyToSeq === null && defaultTargets(member))
+        );
+      }
+      return (
+        mentioned &&
+        !room.relayPaused &&
+        room.allowAgentMentions &&
+        !msg.excerpt.includes("[[NO_REPLY]]") &&
+        (!room.leaderMemberId ||
+          msg.senderMemberId === room.leaderMemberId ||
+          member.memberId === room.leaderMemberId)
+      );
+    });
+    if (queued) pending.add(member.memberId);
+  }
+  return pending;
 }
 
 /**

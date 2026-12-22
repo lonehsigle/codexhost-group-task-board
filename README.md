@@ -10,6 +10,15 @@
 | --- | --- | --- |
 | ![群聊右侧栏任务看板](assets/screenshot-sidebar.png) | ![任务详情与产物](assets/screenshot-detail.png) | ![跨群指挥台与 MCP 接入](assets/screenshot-page.png) |
 
+## v1.8.0 对照 CodexHost v0.55.0 源码修正协作行为
+
+- **空闲判断修正**：宿主会话在一轮结束后是 `completed` 或 `failed`，不是 `idle`。此前刚完成工作的成员因此不会出现在空闲候选人中，现已计为空闲；上一轮失败的成员会在成员提示和 `group_room_context`（`last_turn_failed`）中标出。
+- **待唤醒感知真正生效**：宿主只在内存中保存 `pendingWakes`，不写入群文件，v1.7.0 的读取始终为空。现改为根据「已提及但尚未送达」的群消息推断，并排除领队模式、接力暂停、`[[NO_REPLY]]`、私聊和已插话等不会唤醒的情况。成员空闲时只看 2 分钟内的消息，避免已取消的唤醒一直占位。
+- **任务文字不再误唤醒他人**：标题、备注或派发留言中的 `group-member://` 链接和 `@!成员` 会在派单和简报中转为普通文字，只有派发目标会被唤醒。邮箱和 `@types/node` 这类包名保持原样。
+- **CH Web 页内跳转修正**：用手机或其他电脑打开管理页时，「过程 ↗」「打开群聊 ↗」改为在当前浏览器内跳转，不再到宿主电脑上弹出窗口。独立 Desktop Shell 内仍为免刷新切换。
+- **接力上限语义对齐**：`relayHopLimit: 0` 表示不限次数，RPC 返回的 `maxAgentHops` 现为 `0`，不再显示为 20。
+- **暂不使用 `ctx.notifications`**：订阅通知须在清单中声明 `permissions`，不识别该字段的旧宿主会拒绝安装整个插件，因此继续使用轮询。
+
 ## v1.7.1 顶部工具栏与搜索区默认折叠
 
 - **默认折叠释放任务列表视野**：顶栏（`MCP` 徽章与刷新按钮之间）新增折叠/展开按钮，将顶部辅助操作（`发群公告` / `回到当前群`、`自动派发协作`开关、群领队与成员筛选 HUD、统计汇总栏）以及新建任务与搜索框设为**默认折叠**，让打开群聊右侧栏或跨群看板时直接聚焦筛选条与任务列表；收起时完整保留未提交草稿与搜索/成员筛选条件，并在按钮右上角通过指示圆点提示存在激活筛选。
@@ -91,7 +100,7 @@
 ## 安装方式
 
 1. **从插件市场安装**：在 CodexHost Web「插件」中心或 Desktop「设置 → 插件」搜索 **群聊任务协同看板 (MCP)** 一键安装。
-2. **手动导入**。使用本地构建的 `dist/group-task-board-v1.7.1.zip` 或从 [Releases](https://github.com/lonehsigle/codexhost-group-task-board/releases/latest) 下载已发布的插件 ZIP，在插件中心选择「导入插件」，核对版本并启用。
+2. **手动导入**。使用本地构建的 `dist/group-task-board-v1.8.0.zip` 或从 [Releases](https://github.com/lonehsigle/codexhost-group-task-board/releases/latest) 下载已发布的插件 ZIP，在插件中心选择「导入插件」，核对版本并启用。
 
 ## MCP 接入方式
 
@@ -128,7 +137,7 @@
 
 ```bash
 npm test      # 运行存储、群聊解析、产物预览、官方桥接、双模式开关、空闲自动派发、MCP 工具与后端 RPC 全套单测
-npm run pack  # 静态安全校验、v0.55 Schema 审计并打包 dist/package/ 与 dist/group-task-board-v1.7.1.zip
+npm run pack  # 静态安全校验、v0.55 Schema 审计并打包 dist/package/ 与 dist/group-task-board-v1.8.0.zip
 ```
 
 ## 开源许可

@@ -3,6 +3,7 @@ import {
   formatMemberMentionLink,
   getGroupRoom,
   getRoomLeader,
+  neutralizeMentions,
   readGroupMessages,
   resolveMemberRef,
 } from "./rooms.mjs";
@@ -89,12 +90,14 @@ export function buildDispatchChatMessage({
 }) {
   const isZh = typeof locale === "string" && locale.toLowerCase().startsWith("zh");
   const mentionPrefix = targetMember ? `${formatMemberMentionLink(targetMember)} ` : "";
-  const custom = typeof customMessage === "string" && customMessage.trim() ? customMessage.trim() : "";
+  const title = neutralizeMentions(task.title, room);
+  const progressNote = neutralizeMentions(task.progressNote, room);
+  const custom = neutralizeMentions(customMessage, room).trim();
   const leader = room ? getRoomLeader(room) : null;
-  const noteHint = task.progressNote
+  const noteHint = progressNote
     ? isZh
-      ? `（备注：${task.progressNote}）`
-      : ` (Note: ${task.progressNote})`
+      ? `（备注：${progressNote}）`
+      : ` (Note: ${progressNote})`
     : "";
 
   const staleInProgressHint =
@@ -122,8 +125,8 @@ export function buildDispatchChatMessage({
           ? "请统筹拆解/推进，并在任务看板同步最新状态。"
           : `${claimPrefix}完成后请同步更新任务看板状态。`;
     const leadIn = isAutoDispatch
-      ? `你当前已空闲，现自动派发群任务看板中排队的任务 #${task.shortId}「${task.title}」${noteHint}，`
-      : `请跟进任务 #${task.shortId}「${task.title}」${noteHint}，`;
+      ? `你当前已空闲，现自动派发群任务看板中排队的任务 #${task.shortId}「${title}」${noteHint}，`
+      : `请跟进任务 #${task.shortId}「${title}」${noteHint}，`;
     return `${mentionPrefix}${leadIn}${tail}${staleInProgressHint}`;
   }
 
@@ -138,8 +141,8 @@ export function buildDispatchChatMessage({
           ? "Please call group_task_claim to claim it and update the task board when done."
           : "Please update the task board when done.";
   const leadIn = isAutoDispatch
-    ? `You are now idle—auto-dispatching queued board task #${task.shortId} "${task.title}"${noteHint}. `
-    : `Please follow up on task #${task.shortId} "${task.title}"${noteHint}. `;
+    ? `You are now idle—auto-dispatching queued board task #${task.shortId} "${title}"${noteHint}. `
+    : `Please follow up on task #${task.shortId} "${title}"${noteHint}. `;
   return `${mentionPrefix}${leadIn}${tail}${staleInProgressHint}`;
 }
 
@@ -594,7 +597,7 @@ export class GroupTaskDispatcher {
           }
           this.#memberLastThreadId.set(m.memberId, m.threadId);
           const rt = m.runtimeState ?? "idle";
-          if (rt === "running" || rt === "waiting") {
+          if (rt === "running" || rt === "waiting" || m.hasPendingWake) {
             this.#memberIdleSince.delete(m.memberId);
           } else if (!this.#memberIdleSince.has(m.memberId)) {
             this.#memberIdleSince.set(m.memberId, now);

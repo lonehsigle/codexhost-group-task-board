@@ -5,7 +5,7 @@
     "en": "Group Task Board (MCP)",
     "zh-CN": "群聊任务协同看板 (MCP)"
   },
-  "version": "1.7.1",
+  "version": "1.8.0",
   "description": {
     "en": "Search group tasks and deliverables in CodexHost or via local MCP. Preview files, protect concurrent edits and clear only visible completed tasks. Manual collaboration by default, with optional auto-dispatch.",
     "zh-CN": "在 CodexHost 群聊和本地 MCP 中按编号、负责人或产物搜索任务。支持交付预览、多人编辑冲突提醒、按筛选结果清理。默认人工协作，可选空闲自动派发。"

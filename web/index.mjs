@@ -1,4 +1,5 @@
 import { mountTaskBoardView } from "../shared/board-view.mjs";
+import { publishWebNavigation } from "../shared/host-navigation.mjs";
 import { createTranslator } from "../shared/i18n.mjs";
 
 const STRIP_ICON_SVG =
@@ -60,6 +61,8 @@ export function activate(api) {
     api.navigate && typeof api.navigate.openThread === "function"
       ? (threadId) => api.navigate.openThread(threadId)
       : null;
+
+  if (openThread) api.track(publishWebNavigation(globalThis.window, openThread));
 
   const mountedViews = new Set();
 

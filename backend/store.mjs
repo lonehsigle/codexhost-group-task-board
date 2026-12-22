@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readdir, readFile, rename, rm } from "node:fs/promises";
 import path from "node:path";
-import { formatMemberLabel, getRoomLeader, resolveMemberRef } from "./rooms.mjs";
+import { formatMemberLabel, getRoomLeader, neutralizeMentions, resolveMemberRef } from "./rooms.mjs";
 
 export const TASK_STATUSES = ["todo", "in_progress", "blocked", "done", "cancelled"];
 export const TASK_PRIORITIES = ["high", "normal", "low"];
@@ -633,7 +633,7 @@ export function formatBoardMarkdownBrief(board, room = null, options = {}) {
   if (recentDone.length > 0) {
     sections.push("", `**Recent Completed (latest ${recentLimit})**`, ...recentDone.map(formatLine));
   }
-  return sections.join("\n");
+  return neutralizeMentions(sections.join("\n"), room);
 }
 
 /** Per-scope atomic JSON task board store with serialized write queues. */

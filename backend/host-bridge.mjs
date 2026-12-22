@@ -2,6 +2,7 @@ import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import path from "node:path";
 import {
+  derivePendingWakeMemberIds,
   GROUP_MEMORY_DEFAULT_MAX_BYTES,
   GROUP_MEMORY_PROTOCOL_END,
   GROUP_MEMORY_PROTOCOL_START,
@@ -399,9 +400,10 @@ export class HostGroupBridge {
   async enrichRoom(room, runtimeMapOverride = null) {
     if (!room) return null;
     const runtimeMap = runtimeMapOverride ?? (await this.getThreadRuntimeMap());
-    const pendingWakeIds = new Set(
-      Array.isArray(room.pendingWakes) ? room.pendingWakes.map((w) => w?.memberId).filter(Boolean) : [],
-    );
+    const isBusyState = (state) => state === "running" || state === "waiting";
+    const pendingWakeIds = await derivePendingWakeMemberIds(this.#hostDataDir, room, (member) =>
+      isBusyState(runtimeMap.get(member.threadId)?.state),
+    ).catch(() => new Set());
     const members = await Promise.all(
       room.members.map(async (member) => {
         // Skip local activity matching for remote Peer members to avoid cross-host threadId collisions.
@@ -415,7 +417,9 @@ export class HostGroupBridge {
         return {
           ...member,
           harnessName,
-          runtimeState: runtime?.state ?? "idle",
+          // Host sessions also report how the last Turn ended ("completed" / "failed"): not busy.
+          runtimeState: isBusyState(runtime?.state) ? runtime.state : "idle",
+          lastTurnFailed: runtime?.state === "failed",
           pendingKind: runtime?.pendingKind ?? null,
           activeSubagents,
           activeSubagentCount: activeSubagents.length,

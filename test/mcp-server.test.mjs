@@ -951,7 +951,7 @@ test("backend activate(ctx) integrates Host bridge (follow-up, system notice, sh
     // Manifest sanity check (autoDispatchOnIdle defaults to false)
     const manifest = JSON.parse(await readFile(path.resolve("manifest.json"), "utf8"));
     assert.equal(manifest.manifestVersion, 2);
-    assert.equal(manifest.version, "1.7.1");
+    assert.equal(manifest.version, "1.8.0");
     const autoDispatchSchema = manifest.settingsSchema.find((s) => s.key === "autoDispatchOnIdle");
     assert.equal(autoDispatchSchema?.default, false);
   } finally {
@@ -1003,7 +1003,8 @@ test("End-to-end busy-member collaboration: leader queues tasks on board, member
         describe: async (id) => ({ id, name: id === "codex" ? "Codex" : "Claude Code" }),
       },
       __dispatcherOptions: {
-        pollIntervalMs: 500,
+        // This test drives sweeps by hand; a live timer would race it for the dispatch.
+        pollIntervalMs: 60_000,
         idleStableMs: 50,
         memberCooldownMs: 50,
       },

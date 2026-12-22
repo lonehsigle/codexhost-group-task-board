@@ -6,6 +6,7 @@ import {
   escapeHtml,
   formatRelativeTime,
 } from "../shared/format.mjs";
+import { createPageNavigation } from "../shared/host-navigation.mjs";
 import { actionError, createTranslator } from "../shared/i18n.mjs";
 
 function cleanJson(value) {
@@ -33,11 +34,6 @@ export async function mount(root, api) {
 
   const hostTarget =
     typeof api.hostTarget === "string" && api.hostTarget.trim() ? api.hostTarget.trim() : "";
-
-  const nativeOpenThread =
-    api.navigate && typeof api.navigate.openThread === "function"
-      ? (threadId) => api.navigate.openThread(threadId)
-      : null;
 
   const state = {
     locale: api.locale || "en",
@@ -858,13 +854,11 @@ export async function mount(root, api) {
     ) {
       const contentEl = root.querySelector("[data-gtbp-content]");
       if (contentEl) {
-        const canOpenHostRoute = state.overview?.bridge?.canOpenHostRoute === true;
-        const effectiveOpenThread =
-          nativeOpenThread ??
-          (canOpenHostRoute ? (threadId) => invoke("host.navigate", { threadId }) : null);
-        const effectiveOpenRoom = canOpenHostRoute
-          ? (roomId) => invoke("host.navigate", { roomId })
-          : null;
+        const navigation = createPageNavigation({
+          api,
+          invoke,
+          canOpenHostRoute: state.overview?.bridge?.canOpenHostRoute === true,
+        });
         boardController = mountTaskBoardView({
           root: contentEl,
           invoke,
@@ -873,8 +867,8 @@ export async function mount(root, api) {
           compact: false,
           initialScopeId: state.selectedNav,
           allowScopeSwitch: false,
-          onNavigateThread: effectiveOpenThread,
-          onNavigateRoom: effectiveOpenRoom,
+          onNavigateThread: navigation.openThread,
+          onNavigateRoom: navigation.openRoom,
           onBoardChanged: () => {
             void refreshSidebarCountsOnly();
           },
