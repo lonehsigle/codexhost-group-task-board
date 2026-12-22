@@ -33,7 +33,7 @@ import {
 
 const SERVER_INFO = {
   name: "codexhost-group-task-board",
-  version: "1.7.0",
+  version: "1.7.1",
 };
 const EXPECTED_REVISION = {
   type: "integer",

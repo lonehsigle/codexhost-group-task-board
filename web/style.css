@@ -384,6 +384,46 @@ body[data-theme="dark"] .gtb-rightbar-root:not([data-color-scheme="light"]) .gtb
   background: var(--gtb-surface-hover);
 }
 
+.gtb-controls-toggle {
+  position: relative;
+}
+
+.gtb-controls-toggle .gtb-controls-chevron {
+  transition: transform 0.16s ease;
+}
+
+.gtb-controls-toggle.is-expanded .gtb-controls-chevron {
+  transform: rotate(180deg);
+}
+
+.gtb-controls-toggle.has-indicator::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--gtb-accent-solid);
+}
+
+.gtb-collapsible-section[hidden] {
+  display: none !important;
+}
+
+.gtb-controls-top > .gtb-header-actions {
+  padding: 2px 14px 6px;
+}
+
+.gtb-shell.is-controls-collapsed .gtb-header {
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--gtb-border-subtle);
+}
+
+.gtb-shell.is-controls-collapsed .gtb-filters {
+  padding-top: 8px;
+}
+
 /* More dropdown menu — concentric radii: outer 8px - padding 4px = inner 4px */
 .gtb-more-wrap {
   position: relative;

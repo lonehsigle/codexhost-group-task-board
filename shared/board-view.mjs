@@ -30,6 +30,11 @@ const REFRESH_ICON_SVG =
   '<path d="M13.25 8a5.25 5.25 0 1 1-1.38-3.55M13.25 2.75v2.5h-2.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>' +
   "</svg>";
 
+const CONTROLS_CHEVRON_SVG =
+  '<svg class="gtb-controls-chevron" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">' +
+  '<path d="M3.75 6L8 10.25L12.25 6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>' +
+  "</svg>";
+
 const MORE_ICON_SVG =
   '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">' +
   '<circle cx="3.5" cy="8" r="1.25" fill="currentColor"/><circle cx="8" cy="8" r="1.25" fill="currentColor"/><circle cx="12.5" cy="8" r="1.25" fill="currentColor"/>' +
@@ -329,6 +334,7 @@ export function mountTaskBoardView({
     detailMode: "edit",
     detailDirty: false,
     artifactPreview: null,
+    controlsExpanded: false,
     showMoreMenu: false,
     pendingExternalVersion: null,
     confirmDeleteTaskId: null,
@@ -2113,84 +2119,93 @@ export function mountTaskBoardView({
       state.scopeId.startsWith("session:draft-") &&
       state.rooms.length > 0;
 
+    const controlsExpanded = state.controlsExpanded === true;
+    const hasActiveHiddenControls =
+      !controlsExpanded &&
+      (state.memberFilterId !== null ||
+        Boolean(state.query && state.query.trim()) ||
+        Boolean(state.createDraft.title && state.createDraft.title.trim()));
+
     const bodyHtml = state.artifactPreview
       ? renderArtifactViewer()
       : selectedTask
         ? renderDetailView(selectedTask)
         : `
-        <form class="gtb-create-box" data-gtb-create-form>
-          <div class="gtb-create-row">
-            <input type="text" class="gtb-input" data-gtb-quick-title value="${escapeHtml(state.createDraft.title)}" placeholder="${escapeHtml(quickPlaceholder)}" maxlength="200"${state.loading ? " disabled" : ""} />
+        <div class="gtb-collapsible-section gtb-controls-composer" data-gtb-controls-composer${controlsExpanded ? "" : " hidden"}>
+          <form class="gtb-create-box" data-gtb-create-form>
+            <div class="gtb-create-row">
+              <input type="text" class="gtb-input" data-gtb-quick-title value="${escapeHtml(state.createDraft.title)}" placeholder="${escapeHtml(quickPlaceholder)}" maxlength="200"${state.loading ? " disabled" : ""} />
+              ${
+                state.mode === "group" && state.room
+                  ? `<button type="button" class="gtb-btn-ghost" data-gtb-quick-from-msg title="${escapeHtml(t("new.pickMessage"))}"${state.loading ? " disabled" : ""}>${escapeHtml(t("header.fromMessages"))}</button>`
+                  : ""
+              }
+              <button type="button" class="gtb-btn-ghost" data-gtb-toggle-create-opts${state.loading ? " disabled" : ""}>${escapeHtml(t("new.more"))}</button>
+              <button type="submit" class="gtb-btn-primary"${state.loading ? " disabled" : ""}>${escapeHtml(t("new.add"))}</button>
+            </div>
             ${
-              state.mode === "group" && state.room
-                ? `<button type="button" class="gtb-btn-ghost" data-gtb-quick-from-msg title="${escapeHtml(t("new.pickMessage"))}"${state.loading ? " disabled" : ""}>${escapeHtml(t("header.fromMessages"))}</button>`
-                : ""
-            }
-            <button type="button" class="gtb-btn-ghost" data-gtb-toggle-create-opts${state.loading ? " disabled" : ""}>${escapeHtml(t("new.more"))}</button>
-            <button type="submit" class="gtb-btn-primary"${state.loading ? " disabled" : ""}>${escapeHtml(t("new.add"))}</button>
-          </div>
-          ${
-            state.showCreateOptions
-              ? `<div class="gtb-create-extra">
-                  <div class="gtb-create-grid-2">
-                    <select class="gtb-select" data-gtb-create-assignee aria-label="${escapeHtml(t("new.assignee"))}">${renderMemberOptions("", effectiveCreateAssignee)}</select>
-                    <select class="gtb-select" data-gtb-create-priority aria-label="${escapeHtml(t("new.priority"))}">
-                      ${PRIORITY_ORDER.map(
-                        (pr) =>
-                          `<option value="${pr}"${state.createDraft.priority === pr ? " selected" : ""}>${escapeHtml(t(`priority.${pr}`))}</option>`,
-                      ).join("")}
-                    </select>
-                  </div>
-                  ${
-                    defaultLeader?.status === "muted"
-                      ? `<div class="gtb-muted gtb-leader-muted-hint">${escapeHtml(t("new.leaderMutedHint"))}</div>`
-                      : ""
-                  }
-                  <div class="gtb-queue-hint-banner" data-gtb-create-queue-hint${createQueueHintText ? "" : " hidden"}>${escapeHtml(createQueueHintText)}</div>
-                  ${renderBlockedByEditor({ target: "create", items: state.createDraft.blockedByItems, showLabel: true })}
-                  <input type="text" class="gtb-input" data-gtb-create-note value="${escapeHtml(state.createDraft.progressNote)}" placeholder="${escapeHtml(t("new.notePlaceholder"))}" maxlength="500" />
-                  <div class="gtb-create-footer">
-                    <div class="gtb-create-toggles">
-                      <label class="gtb-checkbox-row">
-                        <input type="checkbox" data-gtb-create-needs-human${state.createDraft.needsHuman ? " checked" : ""} />
-                        <span>${escapeHtml(t("new.needsHuman"))}</span>
-                      </label>
+              state.showCreateOptions
+                ? `<div class="gtb-create-extra">
+                    <div class="gtb-create-grid-2">
+                      <select class="gtb-select" data-gtb-create-assignee aria-label="${escapeHtml(t("new.assignee"))}">${renderMemberOptions("", effectiveCreateAssignee)}</select>
+                      <select class="gtb-select" data-gtb-create-priority aria-label="${escapeHtml(t("new.priority"))}">
+                        ${PRIORITY_ORDER.map(
+                          (pr) =>
+                            `<option value="${pr}"${state.createDraft.priority === pr ? " selected" : ""}>${escapeHtml(t(`priority.${pr}`))}</option>`,
+                        ).join("")}
+                      </select>
+                    </div>
+                    ${
+                      defaultLeader?.status === "muted"
+                        ? `<div class="gtb-muted gtb-leader-muted-hint">${escapeHtml(t("new.leaderMutedHint"))}</div>`
+                        : ""
+                    }
+                    <div class="gtb-queue-hint-banner" data-gtb-create-queue-hint${createQueueHintText ? "" : " hidden"}>${escapeHtml(createQueueHintText)}</div>
+                    ${renderBlockedByEditor({ target: "create", items: state.createDraft.blockedByItems, showLabel: true })}
+                    <input type="text" class="gtb-input" data-gtb-create-note value="${escapeHtml(state.createDraft.progressNote)}" placeholder="${escapeHtml(t("new.notePlaceholder"))}" maxlength="500" />
+                    <div class="gtb-create-footer">
+                      <div class="gtb-create-toggles">
+                        <label class="gtb-checkbox-row">
+                          <input type="checkbox" data-gtb-create-needs-human${state.createDraft.needsHuman ? " checked" : ""} />
+                          <span>${escapeHtml(t("new.needsHuman"))}</span>
+                        </label>
+                        ${
+                          canAutoDispatch
+                            ? `<label class="gtb-checkbox-row">
+                                <input type="checkbox" data-gtb-create-notify-group${state.createDraft.notifyGroup ? " checked" : ""} />
+                                <span>${escapeHtml(t("new.notifyGroup"))}</span>
+                              </label>`
+                            : ""
+                        }
+                      </div>
                       ${
-                        canAutoDispatch
-                          ? `<label class="gtb-checkbox-row">
-                              <input type="checkbox" data-gtb-create-notify-group${state.createDraft.notifyGroup ? " checked" : ""} />
-                              <span>${escapeHtml(t("new.notifyGroup"))}</span>
-                            </label>`
+                        state.mode === "group" && state.room
+                          ? `<button type="button" class="gtb-btn-ghost" data-gtb-toggle-msg-picker>${escapeHtml(
+                              state.showRecentMessages ? t("new.hideMessages") : t("new.pickMessage"),
+                            )}</button>`
                           : ""
                       }
                     </div>
                     ${
-                      state.mode === "group" && state.room
-                        ? `<button type="button" class="gtb-btn-ghost" data-gtb-toggle-msg-picker>${escapeHtml(
-                            state.showRecentMessages ? t("new.hideMessages") : t("new.pickMessage"),
-                          )}</button>`
+                      state.pickedSourceMessageSeq
+                        ? `<div class="gtb-picked-msg-bar">
+                            <span>${escapeHtml(t("new.pickedMessage", { seq: state.pickedSourceMessageSeq }))}${
+                              state.pickedAttachments.length > 0 ? ` (+${state.pickedAttachments.length} 📎)` : ""
+                            }</span>
+                            <button type="button" class="gtb-btn-ghost" data-gtb-clear-picked-msg>${escapeHtml(t("new.clearMessage"))}</button>
+                          </div>`
                         : ""
                     }
-                  </div>
-                  ${
-                    state.pickedSourceMessageSeq
-                      ? `<div class="gtb-picked-msg-bar">
-                          <span>${escapeHtml(t("new.pickedMessage", { seq: state.pickedSourceMessageSeq }))}${
-                            state.pickedAttachments.length > 0 ? ` (+${state.pickedAttachments.length} 📎)` : ""
-                          }</span>
-                          <button type="button" class="gtb-btn-ghost" data-gtb-clear-picked-msg>${escapeHtml(t("new.clearMessage"))}</button>
-                        </div>`
-                      : ""
-                  }
-                  ${renderRecentMessagesPicker()}
-                </div>`
-              : ""
-          }
-        </form>
+                    ${renderRecentMessagesPicker()}
+                  </div>`
+                : ""
+            }
+          </form>
 
-        <div class="gtb-task-search" role="search">
-          <input type="search" class="gtb-input" data-gtb-search maxlength="${MAX_QUERY_LENGTH}" value="${escapeHtml(state.query)}" placeholder="${escapeHtml(t("search.placeholder"))}" aria-label="${escapeHtml(t("search.label"))}" autocomplete="off"${state.loading ? " disabled" : ""} />
-          <span class="gtb-muted" role="status" data-gtb-match-count></span>
+          <div class="gtb-task-search" role="search">
+            <input type="search" class="gtb-input" data-gtb-search maxlength="${MAX_QUERY_LENGTH}" value="${escapeHtml(state.query)}" placeholder="${escapeHtml(t("search.placeholder"))}" aria-label="${escapeHtml(t("search.label"))}" autocomplete="off"${state.loading ? " disabled" : ""} />
+            <span class="gtb-muted" role="status" data-gtb-match-count></span>
+          </div>
         </div>
         <div class="gtb-filters">${filtersHtml}</div>
 
@@ -2215,15 +2230,19 @@ export function mountTaskBoardView({
       `;
 
     const showHeaderSubActions = showReturnToBound || canPostNotice;
+    const toggleControlsLabel = t(
+      controlsExpanded ? "header.collapseControls" : "header.expandControls",
+    );
 
     root.innerHTML = `
-      <div class="gtb-shell${compact ? " is-compact" : ""}">
+      <div class="gtb-shell${compact ? " is-compact" : ""}${controlsExpanded ? "" : " is-controls-collapsed"}">
         <header class="gtb-header">
           <div class="gtb-header-main">
             ${scopeSelector}
             <span class="gtb-mcp-badge ${mcpBadgeClass}" title="${escapeHtml(state.mcp.url ?? state.mcp.error ?? "")}">
               <span class="gtb-dot"></span>${escapeHtml(mcpLabel)}
             </span>
+            <button type="button" class="gtb-icon-btn gtb-header-icon-btn gtb-controls-toggle${controlsExpanded ? " is-active is-expanded" : ""}${hasActiveHiddenControls ? " has-indicator" : ""}" data-gtb-toggle-controls aria-expanded="${controlsExpanded ? "true" : "false"}" title="${escapeHtml(toggleControlsLabel)}" aria-label="${escapeHtml(toggleControlsLabel)}">${CONTROLS_CHEVRON_SVG}</button>
             <button type="button" class="gtb-icon-btn gtb-header-icon-btn" data-gtb-refresh title="${escapeHtml(t("header.refresh"))}" aria-label="${escapeHtml(t("header.refresh"))}">${REFRESH_ICON_SVG}</button>
             <div class="gtb-more-wrap" data-gtb-more-wrap>
               <button type="button" class="gtb-icon-btn gtb-header-icon-btn${state.showMoreMenu ? " is-active" : ""}" data-gtb-more-toggle aria-expanded="${state.showMoreMenu ? "true" : "false"}" title="${escapeHtml(t("header.moreTools"))}" aria-label="${escapeHtml(t("header.moreTools"))}">${MORE_ICON_SVG}</button>
@@ -2243,6 +2262,9 @@ export function mountTaskBoardView({
               }
             </div>
           </div>
+        </header>
+
+        <div class="gtb-collapsible-section gtb-controls-top" data-gtb-controls-top${controlsExpanded ? "" : " hidden"}>
           ${
             showHeaderSubActions
               ? `<div class="gtb-header-actions">
@@ -2259,11 +2281,30 @@ export function mountTaskBoardView({
                 </div>`
               : ""
           }
-        </header>
 
-        ${renderCollabModeBar()}
+          ${renderCollabModeBar()}
 
-        ${renderGroupHud()}
+          ${renderGroupHud()}
+
+          <div class="gtb-summary-bar">
+            <div class="gtb-summary-left">
+              <span class="gtb-summary-counts">${escapeHtml(t("summary.counts", state.counts))}</span>
+              <span class="gtb-summary-version">v${state.board?.boardVersion ?? 0}</span>
+            </div>
+            <div class="gtb-summary-right">
+              ${
+                state.counts.needsHuman > 0
+                  ? `<button type="button" class="gtb-needs-summary-btn" data-gtb-filter="needsHuman"><span class="gtb-status-dot is-warn"></span>${escapeHtml(t("summary.needsHuman", { count: state.counts.needsHuman }))}</button>`
+                  : ""
+              }
+              ${
+                !state.loading && !selectedTask && !state.artifactPreview && doneTotal > 0
+                  ? `<button type="button" class="gtb-btn-ghost" data-gtb-clear-done hidden title="${escapeHtml(t("summary.clearHint"))}"></button>`
+                  : ""
+              }
+            </div>
+          </div>
+        </div>
 
         ${
           showDraftBanner
@@ -2275,25 +2316,6 @@ export function mountTaskBoardView({
               </div>`
             : ""
         }
-
-        <div class="gtb-summary-bar">
-          <div class="gtb-summary-left">
-            <span class="gtb-summary-counts">${escapeHtml(t("summary.counts", state.counts))}</span>
-            <span class="gtb-summary-version">v${state.board?.boardVersion ?? 0}</span>
-          </div>
-          <div class="gtb-summary-right">
-            ${
-              state.counts.needsHuman > 0
-                ? `<button type="button" class="gtb-needs-summary-btn" data-gtb-filter="needsHuman"><span class="gtb-status-dot is-warn"></span>${escapeHtml(t("summary.needsHuman", { count: state.counts.needsHuman }))}</button>`
-                : ""
-            }
-            ${
-              !state.loading && !selectedTask && !state.artifactPreview && doneTotal > 0
-                ? `<button type="button" class="gtb-btn-ghost" data-gtb-clear-done hidden title="${escapeHtml(t("summary.clearHint"))}"></button>`
-                : ""
-            }
-          </div>
-        </div>
 
         <div class="gtb-update-banner" data-gtb-update-banner${state.pendingExternalVersion === null ? " hidden" : ""}>
           <span data-gtb-update-text>${
@@ -2440,6 +2462,13 @@ export function mountTaskBoardView({
       state.detailDirty = false;
       resetCreateDraft();
       void loadBoard();
+    });
+
+    root.querySelector("[data-gtb-toggle-controls]")?.addEventListener("click", () => {
+      captureCreateDraftFromDom();
+      state.controlsExpanded = !state.controlsExpanded;
+      state.showMoreMenu = false;
+      render();
     });
 
     for (const btn of root.querySelectorAll("[data-gtb-refresh]")) {

@@ -10,6 +10,10 @@
 | --- | --- | --- |
 | ![群聊右侧栏任务看板](assets/screenshot-sidebar.png) | ![任务详情与产物](assets/screenshot-detail.png) | ![跨群指挥台与 MCP 接入](assets/screenshot-page.png) |
 
+## v1.7.1 顶部工具栏与搜索区默认折叠
+
+- **默认折叠释放任务列表视野**：顶栏（`MCP` 徽章与刷新按钮之间）新增折叠/展开按钮，将顶部辅助操作（`发群公告` / `回到当前群`、`自动派发协作`开关、群领队与成员筛选 HUD、统计汇总栏）以及新建任务与搜索框设为**默认折叠**，让打开群聊右侧栏或跨群看板时直接聚焦筛选条与任务列表；收起时完整保留未提交草稿与搜索/成员筛选条件，并在按钮右上角通过指示圆点提示存在激活筛选。
+
 ## v1.7.0 适配最新版 CodexHost (v0.50–v0.55.0，兼容 v0.45–v0.55+)
 
 - **原生子智能体（Subagent）活动态聚合与防过早派发**：接入 CodexHost v0.52+ `ctx.activity.read()` 的 `parentThreadId` / `agentNickname` / `agentRole` 身份信息，自动将成员派发出的活跃子智能体聚合到父成员运行态（父 Turn 结束但子代理仍在运行/等待审批时准确保持忙/待审批态，前端成员胶囊展示 `+N` 子代理徽章与角色详情，MCP `group_room_context` 同步呈现 `subagents:N`）；同时感知群聊 `pendingWakes`，避免自动派发器向宿主待唤醒队列中的成员重复发 `@`。
@@ -87,7 +91,7 @@
 ## 安装方式
 
 1. **从插件市场安装**：在 CodexHost Web「插件」中心或 Desktop「设置 → 插件」搜索 **群聊任务协同看板 (MCP)** 一键安装。
-2. **手动导入**。使用本地构建的 `dist/group-task-board-v1.7.0.zip` 或从 [Releases](https://github.com/lonehsigle/codexhost-group-task-board/releases/latest) 下载已发布的插件 ZIP，在插件中心选择「导入插件」，核对版本并启用。
+2. **手动导入**。使用本地构建的 `dist/group-task-board-v1.7.1.zip` 或从 [Releases](https://github.com/lonehsigle/codexhost-group-task-board/releases/latest) 下载已发布的插件 ZIP，在插件中心选择「导入插件」，核对版本并启用。
 
 ## MCP 接入方式
 
@@ -124,7 +128,7 @@
 
 ```bash
 npm test      # 运行存储、群聊解析、产物预览、官方桥接、双模式开关、空闲自动派发、MCP 工具与后端 RPC 全套单测
-npm run pack  # 静态安全校验、v0.55 Schema 审计并打包 dist/package/ 与 dist/group-task-board-v1.7.0.zip
+npm run pack  # 静态安全校验、v0.55 Schema 审计并打包 dist/package/ 与 dist/group-task-board-v1.7.1.zip
 ```
 
 ## 开源许可

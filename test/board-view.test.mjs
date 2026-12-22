@@ -135,3 +135,34 @@ test("same-name members filter by ID, and changing rooms resets the pending dele
   await get("clear-done").trigger("click");
   assert.deepEqual(calls.map((call) => call.method), ["context.resolve", "context.resolve"]);
 });
+
+test("top controls and create/search panel are collapsed by default and toggle cleanly via header button", async (context) => {
+  const { get } = await mountBoard(context, true);
+  // Default collapsed
+  assert.equal(get("toggle-controls").getAttribute("aria-expanded"), "false");
+  assert.equal(get("controls-top").hidden, true);
+  assert.equal(get("controls-composer").hidden, true);
+
+  // Click button to expand
+  get("toggle-controls").trigger("click");
+  assert.equal(get("toggle-controls").getAttribute("aria-expanded"), "true");
+  assert.equal(get("controls-top").hidden, false);
+  assert.equal(get("controls-composer").hidden, false);
+
+  // Fill quick title + search query, collapse again, ensure state preserved and indicator shown
+  get("quick-title").value = "待办草稿";
+  get("search").value = "验收";
+  get("search").trigger("input");
+  get("toggle-controls").trigger("click");
+  assert.equal(get("toggle-controls").getAttribute("aria-expanded"), "false");
+  assert.equal(get("controls-top").hidden, true);
+  assert.equal(get("controls-composer").hidden, true);
+  assert.equal((get("toggle-controls").getAttribute("class") || "").includes("has-indicator"), true);
+
+  // Re-expand and verify draft + query preserved
+  get("toggle-controls").trigger("click");
+  assert.equal(get("controls-top").hidden, false);
+  assert.equal(get("controls-composer").hidden, false);
+  assert.equal(get("quick-title").value, "待办草稿");
+  assert.equal(get("search").value, "验收");
+});
