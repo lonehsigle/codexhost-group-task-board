@@ -240,6 +240,53 @@ function normalizeDispatchMessage(raw) {
   return trimmed ? trimmed.slice(0, MAX_DISPATCH_MESSAGE_LENGTH) : null;
 }
 
+export const BACKGROUND_STATES = [
+  "queued",
+  "starting",
+  "running",
+  "waiting",
+  "completed",
+  "failed",
+  "cancelled",
+];
+const ACTIVE_BACKGROUND_STATES = new Set(["queued", "starting", "running", "waiting"]);
+const MAX_BACKGROUND_PROMPT_LENGTH = 120_000;
+const MAX_BACKGROUND_MESSAGE_LENGTH = 2_000;
+
+/** Whether a background run owns this task, which excludes `@` dispatch and claiming. */
+export function isBackgroundActive(task) {
+  return ACTIVE_BACKGROUND_STATES.has(task?.background?.state);
+}
+
+function sanitizeBackground(raw) {
+  if (!raw || typeof raw !== "object" || !BACKGROUND_STATES.includes(raw.state)) return null;
+  const text = (value, max = MAX_ARTIFACT_PATH_LENGTH) =>
+    typeof value === "string" && value.trim() ? value.trim().slice(0, max) : null;
+  return {
+    state: raw.state,
+    attempt: Number.isSafeInteger(raw.attempt) && raw.attempt > 0 ? raw.attempt : 1,
+    readOnly: raw.readOnly === true,
+    message: text(raw.message, MAX_BACKGROUND_MESSAGE_LENGTH),
+    requestedBy: text(raw.requestedBy, 200),
+    queueReason: raw.state === "queued" ? normalizeQueueReason(raw.queueReason) : null,
+    threadId: text(raw.threadId, 512),
+    parentThreadId: text(raw.parentThreadId, 512),
+    harnessId: text(raw.harnessId, 200),
+    roleSlug: text(raw.roleSlug, 200),
+    cwd: text(raw.cwd),
+    // Needed only to repeat an unanswered launch request with the same content.
+    prompt: raw.state === "starting" ? text(raw.prompt, MAX_BACKGROUND_PROMPT_LENGTH) : null,
+    outcome: raw.outcome === "done" || raw.outcome === "blocked" ? raw.outcome : null,
+    conclusion: text(raw.conclusion, MAX_NOTE_LENGTH),
+    error: text(raw.error, MAX_NOTE_LENGTH),
+    reportPath: text(raw.reportPath),
+    queuedAt: text(raw.queuedAt, 40),
+    startedAt: text(raw.startedAt, 40),
+    finishedAt: text(raw.finishedAt, 40),
+    notifiedAt: text(raw.notifiedAt, 40),
+  };
+}
+
 function sanitizeStoredTask(raw) {
   if (!raw || typeof raw !== "object") return null;
   const id = typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : randomUUID();
@@ -315,6 +362,7 @@ function sanitizeStoredTask(raw) {
         ? raw.dispatchAttempts
         : 0,
     claimedAt: typeof raw.claimedAt === "string" && raw.claimedAt ? raw.claimedAt : null,
+    background: sanitizeBackground(raw.background),
     createdAt,
     updatedAt,
     completedAt: typeof raw.completedAt === "string" && raw.completedAt ? raw.completedAt : null,
@@ -467,7 +515,7 @@ export function findClaimableTasksForMember(tasks, member, room = null) {
   const unassignedReady = [];
 
   for (const task of tasks) {
-    if (task.status !== "todo") continue;
+    if (task.status !== "todo" || isBackgroundActive(task)) continue;
     const depState = computeTaskDependencyState(task, byShortId);
     if (member && isTaskAssignedToMember(task, member, room)) {
       if (depState.ready) assignedReady.push(task);
@@ -558,6 +606,9 @@ export function formatBoardMarkdownBrief(board, room = null, options = {}) {
     }
     if (task.needsHuman && task.status !== "done" && task.status !== "cancelled") {
       parts.push("`NEEDS_HUMAN`");
+    }
+    if (isBackgroundActive(task)) {
+      parts.push(`[background:${task.background.queueReason ?? task.background.state}]`);
     }
     if (task.status === "todo" && task.dispatchState === "queued") {
       parts.push(task.queueReason ? `[queued:${task.queueReason}]` : "[queued]");
@@ -853,6 +904,7 @@ export class TaskBoardStore {
             : null,
         dispatchAttempts: dispatchState === "dispatched" ? 1 : 0,
         claimedAt: status === "in_progress" ? now : null,
+        background: null,
         createdAt: now,
         updatedAt: now,
         completedAt: status === "done" ? now : null,
@@ -866,7 +918,11 @@ export class TaskBoardStore {
     });
   }
 
-  async updateTask(rawScopeId, selector, patch) {
+  /**
+   * `internal.background(run, task)` is reserved for the delegator and never reachable from tool or
+   * RPC input. It runs under the board lock; returning undefined abandons the whole update.
+   */
+  async updateTask(rawScopeId, selector, patch, internal = {}) {
     const scopeId = validateScopeId(rawScopeId);
     if (!patch || typeof patch !== "object") throw new Error("Update patch is required");
 
@@ -887,6 +943,13 @@ export class TaskBoardStore {
           : "human";
       let changed = false;
       const wasDone = current.status === "done";
+
+      if (internal.background) {
+        const run = internal.background(current.background, current);
+        if (run === undefined) return { board, task: current, changed: false, newlyUnblocked: [] };
+        next.background = sanitizeBackground(run);
+        changed = true;
+      }
 
       if (patch.title !== undefined) {
         const title = typeof patch.title === "string" ? patch.title.trim() : "";
@@ -1175,6 +1238,9 @@ export class TaskBoardStore {
         if (candidate.status === "done" || candidate.status === "cancelled") {
           throw new Error(`Task #${candidate.shortId} is already ${candidate.status} and cannot be claimed.`);
         }
+        if (isBackgroundActive(candidate)) {
+          throw new Error(`Task #${candidate.shortId} is running in the background and cannot be claimed.`);
+        }
         const alreadyMine =
           (effectiveMemberId && candidate.assigneeMemberId === effectiveMemberId) ||
           (effectiveName &&
@@ -1295,6 +1361,9 @@ export class TaskBoardStore {
       const idx = resolveTaskIndex(board.tasks, selector);
       if (idx === -1) throw new Error(`Task not found: ${String(selector)}`);
       checkRevision(board.tasks[idx], expectedRevision);
+      if (isBackgroundActive(board.tasks[idx])) {
+        throw new Error(`Task #${board.tasks[idx].shortId} is running in the background. Stop that run first.`);
+      }
       const [removed] = board.tasks.splice(idx, 1);
       const now = new Date().toISOString();
       board.boardVersion += 1;
@@ -1318,7 +1387,11 @@ export class TaskBoardStore {
       const kept = [];
       let removedCount = 0;
       for (const task of board.tasks) {
-        if ((!selected || selected.has(task.id)) && (task.status === "done" || task.status === "cancelled")) {
+        if (
+          (!selected || selected.has(task.id)) &&
+          (task.status === "done" || task.status === "cancelled") &&
+          !isBackgroundActive(task)
+        ) {
           removedCount += 1;
         } else {
           kept.push(task);

@@ -310,6 +310,7 @@ export function mountTaskBoardView({
     pollIntervalSec: 2,
     defaultAssignLeader: true,
     autoDispatchOnIdle: false,
+    backgroundDelegation: false,
     filter: "all",
     query: "",
     memberFilterId: null,
@@ -578,6 +579,7 @@ export function mountTaskBoardView({
         typeof payload?.autoDispatchOnIdle === "boolean"
           ? payload.autoDispatchOnIdle
           : state.autoDispatchOnIdle;
+      const incomingBackground = payload?.backgroundDelegation === true;
 
       if (silent && sameScope && incomingVersion < state.board.boardVersion) {
         return;
@@ -592,6 +594,7 @@ export function mountTaskBoardView({
         sameBridge &&
         incomingDefaultLeader === state.defaultAssignLeader &&
         incomingAutoDispatch === state.autoDispatchOnIdle &&
+        incomingBackground === state.backgroundDelegation &&
         payload?.mcp?.running === state.mcp.running &&
         payload?.mcp?.port === state.mcp.port
       ) {
@@ -641,6 +644,7 @@ export function mountTaskBoardView({
       state.pollIntervalSec = payload.pollIntervalSec ?? state.pollIntervalSec;
       state.defaultAssignLeader = incomingDefaultLeader;
       state.autoDispatchOnIdle = incomingAutoDispatch;
+      state.backgroundDelegation = incomingBackground;
       if (!state.autoDispatchOnIdle && state.filter === "queued") {
         state.filter = "all";
       }
@@ -814,6 +818,14 @@ export function mountTaskBoardView({
       isOn && state.mode === "group" && !state.bridge.available
         ? `<span class="gtb-collab-hint">${escapeHtml(t("hud.autoCollabBridgeOffline"))}</span>`
         : "";
+    const localCliPostHint =
+      state.mode === "group" && state.bridge.available && !state.bridge.hasNamedClientToken
+        ? state.bridge.groupPostBlockedByLocalCli
+          ? `<span class="gtb-collab-hint is-warn">${escapeHtml(t("hud.localCliPostBlockedHint"))}</span>`
+          : isOn || state.backgroundDelegation
+            ? `<span class="gtb-collab-hint">${escapeHtml(t("hud.localCliPostNoticeHint"))}</span>`
+            : ""
+        : "";
     return `
       <div class="gtb-collab-bar${isOn ? " is-on" : ""}">
         <button
@@ -835,8 +847,73 @@ export function mountTaskBoardView({
           </span>
         </button>
         ${offlineHint}
+        <button
+          type="button"
+          class="gtb-collab-toggle${state.backgroundDelegation ? " is-on" : ""}"
+          data-gtb-toggle-background
+          role="switch"
+          aria-checked="${state.backgroundDelegation ? "true" : "false"}"
+          title="${escapeHtml(t("bg.toggleTitle"))}"
+        >
+          <span class="gtb-collab-toggle-left">
+            <span class="gtb-collab-dot"></span>
+            <span class="gtb-collab-name">${escapeHtml(t("bg.label"))}</span>
+          </span>
+          <span class="gtb-collab-toggle-right">
+            <span class="gtb-collab-action">${escapeHtml(t(state.backgroundDelegation ? "hud.autoCollabActionDisable" : "hud.autoCollabActionEnable"))}</span>
+            <span class="gtb-switch-track" aria-hidden="true"><span class="gtb-switch-thumb"></span></span>
+          </span>
+        </button>
+        ${state.backgroundDelegation ? `<span class="gtb-collab-hint">${escapeHtml(t("bg.accessHint"))}</span>` : ""}
+        ${localCliPostHint}
       </div>
     `;
+  }
+
+  function isBackgroundActive(task) {
+    return ["queued", "starting", "running", "waiting"].includes(task.background?.state);
+  }
+
+  function renderBackgroundBanner(task) {
+    const run = task.background;
+    if (!run || run.state === "cancelled") return "";
+    const active = isBackgroundActive(task);
+    // A finished run only matters while its result still needs a look.
+    if (!active && (task.status === "done" || task.status === "cancelled")) return "";
+    const label =
+      run.state === "queued" && run.queueReason
+        ? t(`bg.reason.${run.queueReason}`)
+        : run.state === "completed"
+          ? t(run.outcome === "blocked" ? "bg.state.blocked" : "bg.state.unstated")
+          : t(`bg.state.${run.state}`);
+    const dot = run.state === "waiting" || !active ? "is-warn" : run.state === "queued" ? "is-queued" : "is-accent";
+    return `<div class="gtb-dispatch-banner ${run.state === "queued" ? "is-queued" : "is-dispatched"}">
+        <span class="gtb-status-dot ${dot}"></span>
+        <span>${escapeHtml(label)}${run.readOnly ? ` · ${escapeHtml(t("bg.readOnly"))}` : ""}</span>
+        ${
+          run.threadId && onNavigateThread
+            ? `<button type="button" class="gtb-inline-link" data-gtb-open-thread="${escapeHtml(run.threadId)}">${escapeHtml(t(run.state === "waiting" ? "bg.answer" : "bg.open"))}</button>`
+            : ""
+        }
+      </div>`;
+  }
+
+  /** Replaces the `@` actions while a run owns the task, so it cannot be handed out twice. */
+  function renderBackgroundActions(task, assignedMember) {
+    if (isBackgroundActive(task)) {
+      return `<button type="button" class="gtb-btn-ghost" data-gtb-background-stop="${escapeHtml(task.id)}">${escapeHtml(t("bg.stop"))}</button>`;
+    }
+    if (
+      !state.backgroundDelegation ||
+      !state.bridge.available ||
+      state.mode !== "group" ||
+      assignedMember?.status !== "active" ||
+      assignedMember.isRemote
+    ) {
+      return "";
+    }
+    return `<button type="button" class="gtb-btn-ghost gtb-accent-text" data-gtb-background-start="${escapeHtml(task.id)}" title="${escapeHtml(t("bg.startTitle"))}">${escapeHtml(t("bg.start"))}</button>
+      <button type="button" class="gtb-btn-ghost gtb-accent-text" data-gtb-background-start="${escapeHtml(task.id)}" data-gtb-read-only title="${escapeHtml(t("bg.startReadOnlyTitle"))}">${escapeHtml(t("bg.startReadOnly"))}</button>`;
   }
 
   function renderGroupHud() {
@@ -850,6 +927,10 @@ export function mountTaskBoardView({
             : t("hud.leaderMode", { name: room.leaderDisplayName ?? "Leader" }),
         )}</span>`
       : `<span class="gtb-hud-pill"><span class="gtb-status-dot is-neutral"></span>${escapeHtml(t("hud.peerMode"))}</span>`;
+
+    const lightweightPill = room.lightweightActive
+      ? `<span class="gtb-hud-pill is-accent" title="${escapeHtml(t("hud.lightweightTitle"))}"><span class="gtb-status-dot is-accent"></span>${escapeHtml(t("hud.lightweightBadge"))}</span>`
+      : "";
 
     const relayPill = room.relayPaused
       ? `<span class="gtb-hud-pill is-danger"><span class="gtb-status-dot is-danger"></span>${escapeHtml(t("hud.relayPaused"))}</span>`
@@ -949,6 +1030,7 @@ export function mountTaskBoardView({
       <div class="gtb-hud">
         <div class="gtb-hud-row">
           ${leaderPill}
+          ${lightweightPill}
           ${relayPill}
           ${queuedPill}
           ${memBtn}
@@ -1556,6 +1638,7 @@ export function mountTaskBoardView({
           <button type="button" class="gtb-btn-ghost" data-gtb-discard-draft>${escapeHtml(t("detail.reload"))}</button>
         </div>` : ""}
         ${detailDispatchBanner}
+        ${renderBackgroundBanner(task)}
 
         ${isDoneTask ? artifactsBoxHtml : ""}
 
@@ -1618,8 +1701,9 @@ export function mountTaskBoardView({
 
           <div class="gtb-detail-actions">
             <button type="submit" class="gtb-btn-primary" data-gtb-detail-save${draft.conflict || draft.saving ? " disabled" : ""}>${escapeHtml(t(draft.saving ? "detail.saving" : "detail.save"))}</button>
+            ${isDoneTask ? "" : renderBackgroundActions(task, assignedMember)}
             ${
-              !isDoneTask
+              !isDoneTask && !isBackgroundActive(task)
                 ? canSendDirect
                   ? `${
                       autoCollab && task.status === "todo" && task.dispatchState === "queued"
@@ -1770,7 +1854,7 @@ export function mountTaskBoardView({
         : "";
 
     const renderCardDispatchButtons = () => {
-      if (isDoneTask) return "";
+      if (isDoneTask || isBackgroundActive(task)) return "";
       if (!canSendDirect) {
         return `<button type="button" class="gtb-btn-ghost" data-gtb-followup="${escapeHtml(task.id)}">${escapeHtml(
           !assignedMember && getRoomLeaderMember() ? t("card.followUpLeader") : t("card.followUp"),
@@ -1846,6 +1930,7 @@ export function mountTaskBoardView({
         </button>
 
         ${dispatchBannerHtml}
+        ${renderBackgroundBanner(task)}
 
         ${task.progressNote ? `<p class="gtb-card-note">${escapeHtml(task.progressNote)}</p>` : ""}
 
@@ -1911,10 +1996,11 @@ export function mountTaskBoardView({
           ${doneArtifactCta}
           <button type="button" class="gtb-btn-ghost" data-gtb-open-detail="${escapeHtml(task.id)}">${escapeHtml(t("card.detail"))}</button>
           ${
-            !isDoneTask && autoCollab && isTodo && depState.ready
+            !isDoneTask && autoCollab && isTodo && depState.ready && !isBackgroundActive(task)
               ? `<button type="button" class="gtb-btn-ghost" data-gtb-claim-task="${escapeHtml(task.id)}">${escapeHtml(t("queue.actionClaim"))}</button>`
               : ""
           }
+          ${isDoneTask ? "" : renderBackgroundActions(task, assignedMember)}
           ${renderCardDispatchButtons()}
           ${
             !isDoneTask && state.mode === "group" && state.room
@@ -2509,6 +2595,7 @@ export function mountTaskBoardView({
         roomTitle: state.room?.title ?? "",
         locale: state.locale,
         autoCollabEnabled: state.autoDispatchOnIdle === true,
+        backgroundEnabled: state.backgroundDelegation === true,
       });
       const ok = await copyToClipboard(text);
       showToast(ok ? t("header.copied") : t("header.copyFailed"));
@@ -2549,6 +2636,12 @@ export function mountTaskBoardView({
       if (btn) btn.disabled = true;
       try {
         const res = await invoke("group.postNotice", { scopeId: state.room.roomId });
+        if (res?.blockedByLocalCli) {
+          if (res.bridge) state.bridge = res.bridge;
+          state.error = t("hud.localCliPostBlockedHint");
+          render();
+          return;
+        }
         showToast(t("header.noticePosted", { seq: res.seq ?? "?" }));
       } catch (error) {
         state.error = t("error.action", {
@@ -2633,6 +2726,70 @@ export function mountTaskBoardView({
       });
     }
 
+    root.querySelector("[data-gtb-toggle-background]")?.addEventListener("click", async () => {
+      const nextVal = !state.backgroundDelegation;
+      try {
+        const res = await invoke("settings.apply", { backgroundDelegation: nextVal });
+        const wasAuto = state.autoDispatchOnIdle;
+        state.backgroundDelegation = res?.settings?.backgroundDelegation === true;
+        state.autoDispatchOnIdle = res?.settings?.autoDispatchOnIdle === true;
+        if (!state.autoDispatchOnIdle) {
+          state.createDraft.notifyGroup = false;
+          if (state.filter === "queued") state.filter = "all";
+        }
+        render();
+        showToast(t(state.backgroundDelegation ? "bg.onToast" : "bg.offToast"));
+        if (wasAuto !== state.autoDispatchOnIdle && typeof onAutoCollabChange === "function") {
+          onAutoCollabChange(state.autoDispatchOnIdle);
+        }
+      } catch (error) {
+        state.error = t("error.action", {
+          message: error instanceof Error ? error.message : String(error),
+        });
+        render();
+      }
+    });
+
+    const runBackgroundAction = async (taskId, action, readOnly = false) => {
+      try {
+        const res = await invoke("task.delegate", {
+          scopeId: state.scopeId,
+          taskId,
+          action,
+          readOnly,
+          locale: state.locale,
+        });
+        if (!applyMutationResponse(res)) return;
+        if (state.selectedTaskId === taskId && res.task && !state.detailDirty) initDetailDraft(res.task);
+        render();
+        showToast(
+          t(action === "cancel" ? "bg.stoppedToast" : "bg.startedToast", { shortId: res.task?.shortId ?? "?" }),
+        );
+      } catch (error) {
+        if (state.selectedTaskId) captureDetailDraftFromDom();
+        state.error = t("error.action", {
+          message: error instanceof Error ? error.message : String(error),
+        });
+        render();
+      }
+    };
+    for (const btn of root.querySelectorAll("[data-gtb-background-start]")) {
+      btn.addEventListener("click", () => {
+        btn.disabled = true;
+        void runBackgroundAction(
+          btn.getAttribute("data-gtb-background-start"),
+          "start",
+          btn.hasAttribute("data-gtb-read-only"),
+        );
+      });
+    }
+    for (const btn of root.querySelectorAll("[data-gtb-background-stop]")) {
+      btn.addEventListener("click", () => {
+        btn.disabled = true;
+        void runBackgroundAction(btn.getAttribute("data-gtb-background-stop"), "cancel");
+      });
+    }
+
     root.querySelector("[data-gtb-toggle-auto-dispatch]")?.addEventListener("click", async () => {
       const nextVal = !state.autoDispatchOnIdle;
       try {
@@ -2641,6 +2798,7 @@ export function mountTaskBoardView({
           typeof res?.settings?.autoDispatchOnIdle === "boolean"
             ? res.settings.autoDispatchOnIdle
             : nextVal;
+        state.backgroundDelegation = res?.settings?.backgroundDelegation === true;
         if (res?.dispatcher) state.dispatcher = res.dispatcher;
         if (!state.autoDispatchOnIdle) {
           state.createDraft.notifyGroup = false;
@@ -3338,6 +3496,12 @@ export function mountTaskBoardView({
             taskId,
             locale: state.locale,
           });
+          if (res?.blockedByLocalCli) {
+            if (res.bridge) state.bridge = res.bridge;
+            state.error = t("hud.localCliPostBlockedHint");
+            render();
+            return;
+          }
           if (res?.board) {
             if (!applyMutationResponse(res)) return;
             render();
@@ -3374,6 +3538,12 @@ export function mountTaskBoardView({
             locale: state.locale,
           });
           btn.disabled = false;
+          if (res?.blockedByLocalCli) {
+            if (res.bridge) state.bridge = res.bridge;
+            state.error = t("hud.localCliPostBlockedHint");
+            render();
+            return;
+          }
           if (res.targetName && res.targetMuted) {
             showToast(t("card.followUpSentMuted", { target: res.targetName, seq: res.seq ?? "?" }));
           } else if (res.targetName) {

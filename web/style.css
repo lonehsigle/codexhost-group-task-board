@@ -2930,6 +2930,10 @@ html[data-theme="dark"] .gtb-toast-action:hover,
   }
 }
 
+.gtb-collab-hint.is-warn {
+  color: var(--gtb-amber-fg);
+}
+
 /* Reduced motion preference */
 @media (prefers-reduced-motion: reduce) {
   .gtb-shell,

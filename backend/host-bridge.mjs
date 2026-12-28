@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { open } from "node:fs/promises";
+import { open, readFile } from "node:fs/promises";
 import path from "node:path";
 import {
   derivePendingWakeMemberIds,
@@ -12,12 +12,161 @@ import {
 const CLI_CREDENTIALS_MAX_BYTES = 4_096;
 // Strictly shorter than CodexHost ExtensionBackendProcess's 10,000ms hard SIGKILL invoke timeout.
 const BRIDGE_TIMEOUT_MS = 6_500;
+// Starting a child waits for its agent to boot. Only the background sweep calls it, never an RPC.
+const DELEGATE_START_TIMEOUT_MS = 90_000;
+const THREAD_READ_TIMEOUT_MS = 15_000;
 const HOST_SERVICE_TIMEOUT_MS = 2_500;
 const ACTIVITY_CACHE_TTL_MS = 1_200;
 // Strictly below CodexHost v0.49+ backend IPC harness lane ceiling (16 concurrent requests).
 const MAX_CONCURRENT_HARNESS_DESCRIBES = 8;
 
 const MAX_HOST_ROUTE_LENGTH = 2_048;
+const DEFAULT_EXTERNAL_CLIENT_PORT = 4398;
+export const LOCAL_CLI_GROUP_POST_FORBIDDEN_CODE = "LOCAL_CLI_GROUP_POST_FORBIDDEN";
+
+function validateLoopbackEndpoint(rawEndpoint) {
+  if (typeof rawEndpoint !== "string" || !rawEndpoint.trim()) return null;
+  let endpoint;
+  try {
+    endpoint = new URL(rawEndpoint.trim());
+  } catch {
+    return null;
+  }
+  if (
+    endpoint.protocol !== "http:" ||
+    endpoint.hostname !== "127.0.0.1" ||
+    endpoint.username ||
+    endpoint.password ||
+    (endpoint.pathname !== "/" && endpoint.pathname !== "") ||
+    endpoint.search ||
+    endpoint.hash
+  ) {
+    return null;
+  }
+  return endpoint.origin;
+}
+
+function isPidAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === "EPERM";
+  }
+}
+
+/**
+ * Read `<CODEXHOST_DATA_DIR>/external-client-endpoint.json` (contains loopback endpoint and PID,
+ * without any token) for pairing with an explicitly registered dispatch client token.
+ */
+export async function readHostExternalEndpoint(hostDataDir) {
+  const filePath = path.join(hostDataDir, "external-client-endpoint.json");
+  let handle;
+  try {
+    handle = await open(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  } catch {
+    return null;
+  }
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || info.size <= 0 || info.size > CLI_CREDENTIALS_MAX_BYTES) return null;
+    let parsed;
+    try {
+      parsed = JSON.parse(await handle.readFile("utf8"));
+    } catch {
+      return null;
+    }
+    if (!parsed || typeof parsed !== "object" || parsed.schemaVersion !== 1) return null;
+    const endpoint = validateLoopbackEndpoint(parsed.endpoint);
+    if (!endpoint) return null;
+    if (parsed.pid !== undefined && !isPidAlive(parsed.pid)) return null;
+    return {
+      endpoint,
+      pid: Number.isSafeInteger(parsed.pid) ? parsed.pid : null,
+      startedAt: typeof parsed.startedAt === "string" ? parsed.startedAt : "",
+    };
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * Resolve the local CodexHost External Client API connection.
+ * Priority: explicit dispatch client token (extension setting -> CODEXHOST_CLIENT_TOKEN ->
+ * CODEXHOST_CLIENT_TOKEN_FILE) paired with external-client-endpoint.json / cli-credentials.json,
+ * falling back to automatic local-cli credentials (`cli-credentials.json`).
+ */
+export async function resolveHostApiConnection({
+  hostDataDir,
+  clientToken = "",
+  env = process.env,
+} = {}) {
+  let namedToken = typeof clientToken === "string" ? clientToken.trim() : "";
+  if (!namedToken && typeof env?.CODEXHOST_CLIENT_TOKEN === "string") {
+    namedToken = env.CODEXHOST_CLIENT_TOKEN.trim();
+  }
+  if (!namedToken && typeof env?.CODEXHOST_CLIENT_TOKEN_FILE === "string" && env.CODEXHOST_CLIENT_TOKEN_FILE.trim()) {
+    try {
+      namedToken = (await readFile(env.CODEXHOST_CLIENT_TOKEN_FILE.trim(), "utf8")).trim();
+    } catch {
+      namedToken = "";
+    }
+  }
+
+  const cliCreds = await readHostCliCredentials(hostDataDir);
+  if (namedToken) {
+    const descriptor = await readHostExternalEndpoint(hostDataDir);
+    if (descriptor) {
+      return {
+        endpoint: descriptor.endpoint,
+        token: namedToken,
+        pid: descriptor.pid,
+        startedAt: descriptor.startedAt,
+        authMode: "named-client",
+      };
+    }
+    if (cliCreds) {
+      return {
+        endpoint: cliCreds.endpoint,
+        token: namedToken,
+        pid: cliCreds.pid,
+        startedAt: cliCreds.startedAt,
+        authMode: "named-client",
+      };
+    }
+    const rawPort = typeof env?.CODEXHOST_EXTERNAL_CLIENT_PORT === "string"
+      ? env.CODEXHOST_EXTERNAL_CLIENT_PORT.trim()
+      : "";
+    if (rawPort && rawPort.toLowerCase() !== "off") {
+      const port = Number(rawPort);
+      if (Number.isInteger(port) && port >= 1 && port <= 65_535) {
+        return {
+          endpoint: `http://127.0.0.1:${port}`,
+          token: namedToken,
+          pid: null,
+          startedAt: "",
+          authMode: "named-client",
+        };
+      }
+    }
+    return {
+      endpoint: `http://127.0.0.1:${DEFAULT_EXTERNAL_CLIENT_PORT}`,
+      token: namedToken,
+      pid: null,
+      startedAt: "",
+      authMode: "named-client",
+    };
+  }
+
+  if (cliCreds) {
+    return {
+      ...cliCreds,
+      authMode: "local-cli",
+    };
+  }
+  return null;
+}
 
 /**
  * Construct a CodexHost v0.55+ `ctx.windows.showHost(route)` in-page navigation route.
@@ -160,6 +309,9 @@ export function mergeProtocolIntoMemory(existingContent, protocolBlock) {
 export class HostGroupBridge {
   #hostDataDir;
   #ctx;
+  #getClientToken;
+  #env;
+  #groupPostBlockedByLocalCli = false;
   #activityCache = { at: 0, value: null };
   #activityInflight = null;
   #harnessCache = new Map();
@@ -186,17 +338,32 @@ export class HostGroupBridge {
     }
   }
 
-  constructor({ hostDataDir, ctx = null }) {
+  constructor({ hostDataDir, ctx = null, getClientToken = null, env = process.env }) {
     this.#hostDataDir = hostDataDir;
     this.#ctx = ctx;
+    this.#getClientToken = typeof getClientToken === "function" ? getClientToken : () => "";
+    this.#env = env;
   }
 
-  /** Check whether the local CodexHost External Client listener is reachable via cli-credentials.json. */
+  resetGroupPostBlock() {
+    this.#groupPostBlockedByLocalCli = false;
+  }
+
+  /** Check whether the local CodexHost External Client listener is reachable via named client token or cli-credentials.json. */
   async getBridgeStatus() {
-    const creds = await readHostCliCredentials(this.#hostDataDir);
+    const conn = await resolveHostApiConnection({
+      hostDataDir: this.#hostDataDir,
+      clientToken: this.#getClientToken(),
+      env: this.#env,
+    });
+    const hasNamedClientToken = conn?.authMode === "named-client";
+    if (hasNamedClientToken) this.#groupPostBlockedByLocalCli = false;
     return {
-      available: creds !== null,
-      endpoint: creds?.endpoint ?? null,
+      available: conn !== null,
+      endpoint: conn?.endpoint ?? null,
+      authMode: conn?.authMode ?? "none",
+      hasNamedClientToken,
+      groupPostBlockedByLocalCli: !hasNamedClientToken && this.#groupPostBlockedByLocalCli,
       hasActivityApi: typeof this.#ctx?.activity?.read === "function",
       hasWatchUnreadApi: typeof this.#ctx?.activity?.watchUnread === "function",
       hasNotificationsApi: typeof this.#ctx?.notifications?.subscribe === "function",
@@ -447,15 +614,19 @@ export class HostGroupBridge {
     };
   }
 
-  async #callExternalApi(route, body) {
-    const creds = await readHostCliCredentials(this.#hostDataDir);
+  async #callExternalApi(route, body, { timeoutMs = BRIDGE_TIMEOUT_MS } = {}) {
+    const creds = await resolveHostApiConnection({
+      hostDataDir: this.#hostDataDir,
+      clientToken: this.#getClientToken(),
+      env: this.#env,
+    });
     if (!creds) {
       throw new Error(
-        "Local CodexHost external API is unavailable (cli-credentials.json not found or Host listener disabled).",
+        "Local CodexHost external API is unavailable (cli-credentials.json / external-client-endpoint.json not found or Host listener disabled).",
       );
     }
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), BRIDGE_TIMEOUT_MS);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const res = await fetch(`${creds.endpoint}${route}`, {
         method: "POST",
@@ -476,8 +647,33 @@ export class HostGroupBridge {
         }
       }
       if (!res.ok) {
+        const rawCode = json?.error?.code ?? null;
         const msg = json?.error?.message || json?.message || `HTTP ${res.status}`;
-        throw new Error(msg);
+        if (
+          route === "/v1/group/post" &&
+          creds.authMode === "local-cli" &&
+          rawCode === "FORBIDDEN" &&
+          /local cli credentials cannot post group messages/iu.test(msg)
+        ) {
+          this.#groupPostBlockedByLocalCli = true;
+          throw Object.assign(
+            new Error(
+              "CodexHost v0.65+ forbids local-cli credentials from posting group messages. Run `codexhost client add group-task-board --scope dispatch` and paste the chc_... token into extension setting `hostClientToken` (or set CODEXHOST_CLIENT_TOKEN).",
+            ),
+            {
+              code: LOCAL_CLI_GROUP_POST_FORBIDDEN_CODE,
+              permanent: true,
+            },
+          );
+        }
+        // `permanent` separates an answer from the Host from a request that got no answer.
+        throw Object.assign(new Error(msg), {
+          code: rawCode,
+          permanent: Boolean(json?.error) && rawCode !== "UNAUTHORIZED",
+        });
+      }
+      if (route === "/v1/group/post") {
+        this.#groupPostBlockedByLocalCli = false;
       }
       return json;
     } catch (error) {
@@ -515,6 +711,23 @@ export class HostGroupBridge {
       payload.replyToSeq = replyToSeq;
     }
     return this.#callExternalApi("/v1/group/post", payload);
+  }
+
+  /** Start a child Thread. The Host runs children unattended with full access. */
+  startDelegate(input) {
+    return this.#callExternalApi("/v1/delegate/start", input, { timeoutMs: DELEGATE_START_TIMEOUT_MS });
+  }
+
+  readThreadResult(threadId) {
+    return this.#callExternalApi(
+      "/v1/thread/read",
+      { threadId, view: "result" },
+      { timeoutMs: THREAD_READ_TIMEOUT_MS },
+    );
+  }
+
+  cancelThread(threadId) {
+    return this.#callExternalApi("/v1/thread/cancel", { threadId });
   }
 
   /**

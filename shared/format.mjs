@@ -192,14 +192,32 @@ export function buildGroupMemoryProtocol({
   roomTitle,
   locale,
   autoCollabEnabled = false,
+  backgroundEnabled = false,
 }) {
   const idHint = room?.roomId || roomId || "<roomId>";
   const title = room?.title || roomTitle || "";
-  const titlePart = title ? (isChineseLocale(locale) ? `（${title}）` : ` (${title})`) : "";
+  const isZh = isChineseLocale(locale);
+  const titlePart = title ? (isZh ? `（${title}）` : ` (${title})`) : "";
   const leaderName = room?.leaderDisplayName || null;
+  const lightweightLine = room?.lightweightActive
+    ? isZh
+      ? "- **轻量协作模式已开启**：非领队成员默认仅接收定向路由给自己的消息；领队建单或派发时请在任务详情写清上下文与验收要求，成员需要全局态势时优先调用 `group_task_list` / `group_board_brief`。"
+      : "- **Lightweight Mode is active**: non-leader members only receive messages routed to them; leaders should capture key context in task details, and members should consult `group_task_list` / `group_board_brief` for room-wide progress."
+    : null;
+  const backgroundLine = backgroundEnabled
+    ? isZh
+      ? "- **后台委派已开启**：过程不需要出现在群里的独立任务，由派活者建好任务卡后调用 `group_task_delegate`，然后结束本轮；全部结束后看板会唤醒领队一次。需要讨论的工作仍用 `@`。"
+      : "- **Background delegation is on**: for independent work whose process need not appear in the group, create the task and call `group_task_delegate`, then end the turn; the board wakes the leader once when everything has finished. Keep using `@` for work that needs discussion."
+    : null;
+
+  const appendExtras = (lines) => {
+    if (lightweightLine) lines.push(lightweightLine);
+    if (backgroundLine) lines.push(backgroundLine);
+    return lines.join("\n");
+  };
 
   if (!autoCollabEnabled) {
-    if (isChineseLocale(locale)) {
+    if (isZh) {
       const lines = [
         `## 群任务协同规范${titlePart}`,
         `- 本群已启用 \`group-task-board\` 本地 MCP 任务看板（\`roomId\`: \`${idHint}\`，当前为人工协作模式）。`,
@@ -212,7 +230,7 @@ export function buildGroupMemoryProtocol({
           `- 当前为 **领队模式**（领队：${leaderName}）：由领队统一拆解与 \`@\` 调度成员，其余成员完成后更新看板并仅向领队 ${leaderName} 汇报，勿私自 \`@\` 其他队友。`,
         );
       }
-      return lines.join("\n");
+      return appendExtras(lines);
     }
 
     const lines = [
@@ -227,10 +245,10 @@ export function buildGroupMemoryProtocol({
         `- **Leader Mode** is active (Leader: ${leaderName}): the leader breaks down and assigns work; non-leader members update the board and only @mention ${leaderName} for handoff.`,
       );
     }
-    return lines.join("\n");
+    return appendExtras(lines);
   }
 
-  if (isChineseLocale(locale)) {
+  if (isZh) {
     const lines = [
       `## 群任务协同规范${titlePart}`,
       `- 本群已启用 \`group-task-board\` 本地 MCP 任务看板（\`roomId\`: \`${idHint}\`，已开启自动派发协作模式）。`,
@@ -244,7 +262,7 @@ export function buildGroupMemoryProtocol({
         `- **领队模式**（领队：${leaderName}）：由领队统一拆解与调度（忙则挂看板排队，闲则派发）；非领队成员完成后更新看板并仅向领队 ${leaderName} 汇报，勿私自 \`@\` 其他队友。`,
       );
     }
-    return lines.join("\n");
+    return appendExtras(lines);
   }
 
   const lines = [
@@ -260,7 +278,7 @@ export function buildGroupMemoryProtocol({
       `- **Leader Mode** (Leader: ${leaderName}): the leader breaks down and dispatches/queues work; non-leader members update the board and only @mention ${leaderName} for handoff.`,
     );
   }
-  return lines.join("\n");
+  return appendExtras(lines);
 }
 
 /**

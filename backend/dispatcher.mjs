@@ -9,6 +9,7 @@ import {
 } from "./rooms.mjs";
 import {
   computeTaskDependencyState,
+  isBackgroundActive,
   isTaskAssignedToMember,
   isTaskUnassigned,
   stripLeadingAt,
@@ -391,6 +392,9 @@ export class GroupTaskDispatcher {
 
     const foundBefore = await this.#store.getTask(scopeId, taskSelector);
     if (!foundBefore) throw new Error(`Task not found: ${String(taskSelector)}`);
+    if (isBackgroundActive(foundBefore.task)) {
+      throw new Error(`Task #${foundBefore.task.shortId} is running in the background. Stop that run first.`);
+    }
 
     // Optionally reassign before dispatching/queueing
     let board = foundBefore.board;

@@ -167,6 +167,10 @@ export async function mount(root, api) {
     return overview?.settings?.autoDispatchOnIdle === true;
   }
 
+  function isBackgroundEnabled(overview = state.overview) {
+    return overview?.settings?.backgroundDelegation === true;
+  }
+
   function renderSidebarMarkup(overview) {
     const rooms = overview?.rooms ?? [];
     const autoCollab = isAutoCollabEnabled(overview);
@@ -204,6 +208,7 @@ export async function mount(root, api) {
                       ${isWaiting ? '<span class="gtb-rt-dot is-waiting"></span>' : isRunning ? '<span class="gtb-rt-dot is-running"></span>' : ""}
                       ${r.leaderMemberId ? `<span class="gtb-leader-star" title="${escapeHtml(t("hud.leaderBadge"))}">★</span>` : ""}
                       <span class="gtbp-nav-title">${escapeHtml(r.title)}</span>
+                      ${r.lightweightActive ? `<span class="gtbp-lightweight-tag" title="${escapeHtml(t("hud.lightweightTitle"))}">${escapeHtml(t("hud.lightweightBadge"))}</span>` : ""}
                       ${r.relayPaused ? '<span class="gtbp-paused-mark" title="Relay paused">⏸</span>' : ""}
                     </span>
                     <span class="gtbp-nav-badges">
@@ -221,26 +226,46 @@ export async function mount(root, api) {
 
   function renderTopCollabToggle(overview) {
     const isOn = isAutoCollabEnabled(overview);
+    const bgOn = isBackgroundEnabled(overview);
     const titleAttr = isOn ? t("hud.autoCollabTitleOn") : t("hud.autoCollabTitleOff");
     return `
-      <button
-        type="button"
-        class="gtb-collab-toggle gtbp-collab-toggle${isOn ? " is-on" : ""}"
-        data-gtbp-toggle-auto-dispatch
-        role="switch"
-        aria-checked="${isOn ? "true" : "false"}"
-        title="${escapeHtml(titleAttr)}"
-      >
-        <span class="gtb-collab-toggle-left">
-          <span class="gtb-collab-dot"></span>
-          <span class="gtb-collab-name">${escapeHtml(t("hud.autoCollabLabel"))}</span>
-          <span class="gtb-collab-state">${escapeHtml(isOn ? t("hud.autoCollabStateOn") : t("hud.autoCollabStateOff"))}</span>
-        </span>
-        <span class="gtb-collab-toggle-right">
-          <span class="gtb-collab-action">${escapeHtml(isOn ? t("hud.autoCollabActionDisable") : t("hud.autoCollabActionEnable"))}</span>
-          <span class="gtb-switch-track" aria-hidden="true"><span class="gtb-switch-thumb"></span></span>
-        </span>
-      </button>
+      <div class="gtbp-top-switches">
+        <button
+          type="button"
+          class="gtb-collab-toggle gtbp-collab-toggle${isOn ? " is-on" : ""}"
+          data-gtbp-toggle-auto-dispatch
+          role="switch"
+          aria-checked="${isOn ? "true" : "false"}"
+          title="${escapeHtml(titleAttr)}"
+        >
+          <span class="gtb-collab-toggle-left">
+            <span class="gtb-collab-dot"></span>
+            <span class="gtb-collab-name">${escapeHtml(t("hud.autoCollabLabel"))}</span>
+            <span class="gtb-collab-state">${escapeHtml(isOn ? t("hud.autoCollabStateOn") : t("hud.autoCollabStateOff"))}</span>
+          </span>
+          <span class="gtb-collab-toggle-right">
+            <span class="gtb-collab-action">${escapeHtml(isOn ? t("hud.autoCollabActionDisable") : t("hud.autoCollabActionEnable"))}</span>
+            <span class="gtb-switch-track" aria-hidden="true"><span class="gtb-switch-thumb"></span></span>
+          </span>
+        </button>
+        <button
+          type="button"
+          class="gtb-collab-toggle gtbp-collab-toggle${bgOn ? " is-on" : ""}"
+          data-gtbp-toggle-background
+          role="switch"
+          aria-checked="${bgOn ? "true" : "false"}"
+          title="${escapeHtml(t("bg.toggleTitle"))}"
+        >
+          <span class="gtb-collab-toggle-left">
+            <span class="gtb-collab-dot"></span>
+            <span class="gtb-collab-name">${escapeHtml(t("bg.label"))}</span>
+          </span>
+          <span class="gtb-collab-toggle-right">
+            <span class="gtb-collab-action">${escapeHtml(t(bgOn ? "hud.autoCollabActionDisable" : "hud.autoCollabActionEnable"))}</span>
+            <span class="gtb-switch-track" aria-hidden="true"><span class="gtb-switch-thumb"></span></span>
+          </span>
+        </button>
+      </div>
     `;
   }
 
@@ -250,6 +275,19 @@ export async function mount(root, api) {
       try {
         await invoke("settings.apply", { autoDispatchOnIdle: nextVal });
         showToast(nextVal ? t("hud.autoDispatchOnToast") : t("hud.autoDispatchOffToast"));
+        await refreshOverview();
+      } catch (error) {
+        state.error = t("error.action", {
+          message: error instanceof Error ? error.message : String(error),
+        });
+        render();
+      }
+    });
+    root.querySelector("[data-gtbp-toggle-background]")?.addEventListener("click", async () => {
+      const nextVal = !isBackgroundEnabled();
+      try {
+        await invoke("settings.apply", { backgroundDelegation: nextVal });
+        showToast(nextVal ? t("bg.onToast") : t("bg.offToast"));
         await refreshOverview();
       } catch (error) {
         state.error = t("error.action", {
@@ -309,6 +347,36 @@ export async function mount(root, api) {
       try {
         await invoke("settings.apply", { mcpEnabled: true, mcpPort: port });
         showToast(t("page.mcpRestarted"));
+        await refreshOverview();
+      } catch (error) {
+        state.error = t("error.action", {
+          message: error instanceof Error ? error.message : String(error),
+        });
+        render();
+      }
+    });
+
+    root.querySelector("[data-gtbp-client-token-form]")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const tokenInput = root.querySelector("[data-gtbp-client-token-input]");
+      const value = typeof tokenInput?.value === "string" ? tokenInput.value.trim() : "";
+      if (!value) return;
+      try {
+        await invoke("settings.apply", { hostClientToken: value });
+        showToast(t("page.hostClientTokenSaved"));
+        await refreshOverview();
+      } catch (error) {
+        state.error = t("error.action", {
+          message: error instanceof Error ? error.message : String(error),
+        });
+        render();
+      }
+    });
+
+    root.querySelector("[data-gtbp-client-token-clear]")?.addEventListener("click", async () => {
+      try {
+        await invoke("settings.apply", { hostClientToken: "" });
+        showToast(t("page.hostClientTokenCleared"));
         await refreshOverview();
       } catch (error) {
         state.error = t("error.action", {
@@ -431,6 +499,7 @@ export async function mount(root, api) {
         roomTitle: activeRoom?.title,
         locale: state.locale,
         autoCollabEnabled: isAutoCollabEnabled(overview),
+        backgroundEnabled: isBackgroundEnabled(overview),
       }),
     };
     const activeSnippet = snippetMap[state.snippetTab] ?? snippets.codex;
@@ -443,6 +512,19 @@ export async function mount(root, api) {
         ? `${t("header.mcpError")}: ${mcp.error}`
         : t("header.mcpOffline");
 
+    const bridgeBadgeClass = !bridge.available
+      ? "is-offline"
+      : bridge.groupPostBlockedByLocalCli
+        ? "is-error"
+        : "is-online";
+    const bridgeBadgeText = !bridge.available
+      ? t("page.bridgeOffline")
+      : bridge.hasNamedClientToken
+        ? t("page.bridgeNamedClient")
+        : bridge.authMode === "local-cli"
+          ? t("page.bridgeLocalCli")
+          : t("page.bridgeOnline");
+
     const showMemorySyncBtn =
       state.snippetTab === "memoryRule" && bridge.available && activeRoom !== null;
 
@@ -454,8 +536,8 @@ export async function mount(root, api) {
             <span class="gtb-mcp-badge ${badgeClass}">
               <span class="gtb-dot"></span>${escapeHtml(badgeText)}
             </span>
-            <span class="gtb-mcp-badge ${bridge.available ? "is-online" : "is-offline"}">
-              <span class="gtb-dot"></span>${escapeHtml(bridge.available ? t("page.bridgeOnline") : t("page.bridgeOffline"))}
+            <span class="gtb-mcp-badge ${bridgeBadgeClass}">
+              <span class="gtb-dot"></span>${escapeHtml(bridgeBadgeText)}
             </span>
           </div>
           <div class="gtbp-mcp-head-right">
@@ -485,6 +567,30 @@ export async function mount(root, api) {
                     <code>${escapeHtml(mcp.sseUrl ?? `http://127.0.0.1:${settings.mcpPort}/sse`)}</code>
                   </div>
                 </div>
+
+                <form class="gtbp-token-form" data-gtbp-client-token-form>
+                  <label class="gtbp-token-label">
+                    <span class="gtb-muted">${escapeHtml(t("page.hostClientTokenLabel"))}:</span>
+                    <input
+                      type="password"
+                      autocomplete="off"
+                      class="gtb-input gtbp-token-input"
+                      data-gtbp-client-token-input
+                      placeholder="${escapeHtml(
+                        settings.hasHostClientToken
+                          ? t("page.hostClientTokenConfiguredPlaceholder")
+                          : t("page.hostClientTokenPlaceholder"),
+                      )}"
+                    />
+                  </label>
+                  <button type="submit" class="gtb-btn-secondary">${escapeHtml(t("page.hostClientTokenSave"))}</button>
+                  ${
+                    settings.hasHostClientToken
+                      ? `<button type="button" class="gtb-btn-ghost" data-gtbp-client-token-clear>${escapeHtml(t("page.hostClientTokenClear"))}</button>`
+                      : ""
+                  }
+                </form>
+                <div class="gtb-muted gtbp-token-hint">${escapeHtml(t("page.hostClientTokenHint"))}</div>
 
                 <div class="gtbp-tabs">
                   ${[
@@ -741,6 +847,11 @@ export async function mount(root, api) {
         btn.disabled = true;
         try {
           const res = await invoke("group.postFollowUp", { scopeId, taskId, locale: state.locale });
+          if (res?.blockedByLocalCli) {
+            state.error = t("hud.localCliPostBlockedHint");
+            await refreshOverview();
+            return;
+          }
           if (res.targetName && res.targetMuted) {
             showToast(t("card.followUpSentMuted", { target: res.targetName, seq: res.seq ?? "?" }));
           } else if (res.targetName) {

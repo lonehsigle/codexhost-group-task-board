@@ -6,6 +6,7 @@ import {
   GroupTaskDispatcher,
   listIdleCandidates,
 } from "./dispatcher.mjs";
+import { BackgroundDelegator } from "./delegator.mjs";
 import { HostGroupBridge } from "./host-bridge.mjs";
 import { getMcpToolDefinitions, McpTaskServer } from "./mcp-server.mjs";
 import {
@@ -21,6 +22,7 @@ import {
   resolveHostDataDir,
   resolveMemberRef,
 } from "./rooms.mjs";
+import { ReportStore } from "./reports.mjs";
 import {
   formatBoardMarkdownBrief,
   stripLeadingAt,
@@ -124,9 +126,11 @@ const DEFAULT_SETTINGS = {
   mcpEnabled: true,
   mcpPort: 39741,
   mcpToken: "",
+  hostClientToken: "",
   pollIntervalSec: 2,
   defaultAssignLeader: true,
   autoDispatchOnIdle: false,
+  backgroundDelegation: false,
 };
 
 function normalizeSettings(raw) {
@@ -138,6 +142,7 @@ function normalizeSettings(raw) {
       ? rawPort
       : DEFAULT_SETTINGS.mcpPort;
   const mcpToken = typeof input.mcpToken === "string" ? input.mcpToken.trim() : "";
+  const hostClientToken = typeof input.hostClientToken === "string" ? input.hostClientToken.trim() : "";
   const rawPoll = Number(input.pollIntervalSec);
   const pollIntervalSec =
     Number.isInteger(rawPoll) && rawPoll >= 1 && rawPoll <= 30
@@ -147,17 +152,22 @@ function normalizeSettings(raw) {
     typeof input.defaultAssignLeader === "boolean"
       ? input.defaultAssignLeader
       : DEFAULT_SETTINGS.defaultAssignLeader;
+  const backgroundDelegation = input.backgroundDelegation === true;
+  // Both modes hand out the same tasks, so only one may be on; background delegation wins.
   const autoDispatchOnIdle =
-    typeof input.autoDispatchOnIdle === "boolean"
+    !backgroundDelegation &&
+    (typeof input.autoDispatchOnIdle === "boolean"
       ? input.autoDispatchOnIdle
-      : DEFAULT_SETTINGS.autoDispatchOnIdle;
+      : DEFAULT_SETTINGS.autoDispatchOnIdle);
   return {
     mcpEnabled,
     mcpPort,
     mcpToken,
+    hostClientToken,
     pollIntervalSec,
     defaultAssignLeader,
     autoDispatchOnIdle,
+    backgroundDelegation,
   };
 }
 
@@ -166,9 +176,11 @@ function settingsEqual(a, b) {
     a.mcpEnabled === b.mcpEnabled &&
     a.mcpPort === b.mcpPort &&
     a.mcpToken === b.mcpToken &&
+    a.hostClientToken === b.hostClientToken &&
     a.pollIntervalSec === b.pollIntervalSec &&
     a.defaultAssignLeader === b.defaultAssignLeader &&
-    a.autoDispatchOnIdle === b.autoDispatchOnIdle
+    a.autoDispatchOnIdle === b.autoDispatchOnIdle &&
+    a.backgroundDelegation === b.backgroundDelegation
   );
 }
 
@@ -176,7 +188,28 @@ function mcpSettingsChanged(a, b) {
   return a.mcpEnabled !== b.mcpEnabled || a.mcpPort !== b.mcpPort || a.mcpToken !== b.mcpToken;
 }
 
-function buildProtocolBlock({ room, locale, autoCollabEnabled = false }) {
+function buildProtocolBlock({ room, locale, autoCollabEnabled = false, backgroundEnabled = false }) {
+  const isZh = typeof locale === "string" && locale.toLowerCase().startsWith("zh");
+  const extras = [];
+  if (room?.lightweightActive) {
+    extras.push(
+      isZh
+        ? "- **轻量协作模式已开启**：非领队成员默认仅接收定向路由给自己的消息；领队建单或派发时请在任务详情写清上下文与验收要求，成员需要全局态势时优先调用 `group_task_list` / `group_board_brief`。"
+        : "- **Lightweight Mode is active**: non-leader members only receive messages routed to them; leaders should capture key context in task details, and members should consult `group_task_list` / `group_board_brief` for room-wide progress.",
+    );
+  }
+  if (backgroundEnabled) {
+    extras.push(
+      isZh
+        ? "- **后台委派已开启**：过程不需要出现在群里的独立任务，由派活者建好任务卡后调用 `group_task_delegate`，然后结束本轮；全部结束后看板会唤醒领队一次。需要讨论的工作仍用 `@`。"
+        : "- **Background delegation is on**: for independent work whose process need not appear in the group, create the task and call `group_task_delegate`, then end the turn; the board wakes the leader once when everything has finished. Keep using `@` for work that needs discussion.",
+    );
+  }
+  const block = buildModeProtocolBlock({ room, locale, autoCollabEnabled });
+  return extras.length > 0 ? `${block}\n${extras.join("\n")}` : block;
+}
+
+function buildModeProtocolBlock({ room, locale, autoCollabEnabled = false }) {
   const isZh = typeof locale === "string" && locale.toLowerCase().startsWith("zh");
   const roomId = room?.roomId || "<roomId>";
   const leader = room ? getRoomLeader(room) : null;
@@ -250,12 +283,15 @@ function buildProtocolBlock({ room, locale, autoCollabEnabled = false }) {
 export async function activate(ctx) {
   const hostDataDir = resolveHostDataDir(ctx.dataDir);
   const store = new TaskBoardStore(ctx.dataDir);
-  const bridge = new HostGroupBridge({ hostDataDir, ctx });
-  const stdioBridgePath = path.join(ctx.dataDir, "mcp-stdio-bridge.mjs");
-  const runtimeInfoPath = path.join(ctx.dataDir, "mcp-runtime.json");
-
   let settings = DEFAULT_SETTINGS;
   let lastUiLocale = "zh-CN";
+  const bridge = new HostGroupBridge({
+    hostDataDir,
+    ctx,
+    getClientToken: () => settings.hostClientToken,
+  });
+  const stdioBridgePath = path.join(ctx.dataDir, "mcp-stdio-bridge.mjs");
+  const runtimeInfoPath = path.join(ctx.dataDir, "mcp-runtime.json");
 
   const dispatcher = new GroupTaskDispatcher({
     store,
@@ -267,11 +303,20 @@ export async function activate(ctx) {
       ? ctx.__dispatcherOptions
       : {}),
   });
+  const delegator = new BackgroundDelegator({
+    store,
+    hostDataDir,
+    bridge,
+    reports: new ReportStore({ hostDataDir, dataDir: ctx.dataDir }),
+    isEnabled: () => settings.backgroundDelegation,
+    getLocale: () => lastUiLocale,
+  });
   const mcp = new McpTaskServer({
     store,
     hostDataDir,
     bridge,
     dispatcher,
+    delegator,
     isAutoCollabEnabled: () => settings.autoDispatchOnIdle === true,
   });
 
@@ -304,9 +349,22 @@ export async function activate(ctx) {
   async function applyMcpConfig(nextSettings, { force = false } = {}) {
     const prev = settings;
     const next = normalizeSettings(nextSettings);
-    const modeChanged = prev.autoDispatchOnIdle !== next.autoDispatchOnIdle;
+    const modeChanged =
+      prev.autoDispatchOnIdle !== next.autoDispatchOnIdle ||
+      prev.backgroundDelegation !== next.backgroundDelegation;
+    const hostClientTokenChanged = prev.hostClientToken !== next.hostClientToken;
     settings = next;
+    if (hostClientTokenChanged) {
+      bridge.resetGroupPostBlock();
+      delegator.clearWakeBackoff();
+      if (next.hostClientToken) {
+        void delegator.sweepOnce().catch(() => undefined);
+        if (next.autoDispatchOnIdle) void dispatcher.sweepOnce().catch(() => undefined);
+      }
+    }
     void dispatcher.syncWatcher().catch(() => undefined);
+    // Runs started before a restart or before the mode was turned off are still tracked.
+    void delegator.syncWatcher().catch(() => undefined);
     const statusBefore = mcp.getStatus();
     const needsMcpRestart =
       force ||
@@ -397,16 +455,19 @@ export async function activate(ctx) {
       stdioBridgePath,
       bridge: bridgeStatus,
       dispatcher: dispatcher.getStatus(),
+      delegator: delegator.getStatus(),
       settings: {
         mcpEnabled: settings.mcpEnabled,
         mcpPort: settings.mcpPort,
         hasToken: Boolean(settings.mcpToken),
+        hasHostClientToken: Boolean(settings.hostClientToken),
         pollIntervalSec: settings.pollIntervalSec,
         defaultAssignLeader: settings.defaultAssignLeader,
         autoDispatchOnIdle: settings.autoDispatchOnIdle,
+        backgroundDelegation: settings.backgroundDelegation,
       },
       mcp: mcp.getStatus(),
-      tools: getMcpToolDefinitions(settings.autoDispatchOnIdle).map((t) => ({
+      tools: getMcpToolDefinitions(settings.autoDispatchOnIdle, settings.backgroundDelegation).map((t) => ({
         name: t.name,
         description: t.description,
       })),
@@ -530,9 +591,12 @@ export async function activate(ctx) {
       mcp: mcp.getStatus(),
       bridge: bridgeStatus,
       dispatcher: dispatcher.getStatus(),
+      delegator: delegator.getStatus(),
       pollIntervalSec: settings.pollIntervalSec,
       defaultAssignLeader: settings.defaultAssignLeader,
       autoDispatchOnIdle: settings.autoDispatchOnIdle,
+      backgroundDelegation: settings.backgroundDelegation,
+      hasHostClientToken: Boolean(settings.hostClientToken),
       stdioBridgePath,
     });
   });
@@ -626,16 +690,19 @@ export async function activate(ctx) {
       mcp: mcp.getStatus(),
       bridge: bridgeStatus,
       dispatcher: dispatcher.getStatus(),
+      delegator: delegator.getStatus(),
       settings: {
         mcpEnabled: settings.mcpEnabled,
         mcpPort: settings.mcpPort,
         hasToken: Boolean(settings.mcpToken),
+        hasHostClientToken: Boolean(settings.hostClientToken),
         pollIntervalSec: settings.pollIntervalSec,
         defaultAssignLeader: settings.defaultAssignLeader,
         autoDispatchOnIdle: settings.autoDispatchOnIdle,
+        backgroundDelegation: settings.backgroundDelegation,
       },
       stdioBridgePath,
-      tools: getMcpToolDefinitions(settings.autoDispatchOnIdle).map((t) => ({
+      tools: getMcpToolDefinitions(settings.autoDispatchOnIdle, settings.backgroundDelegation).map((t) => ({
         name: t.name,
         description: t.description,
       })),
@@ -828,6 +895,39 @@ export async function activate(ctx) {
     });
   });
 
+  /** Run a task in a child session outside the group, or stop such a run. */
+  registerHandler("task.delegate", async (rawParams) => {
+    const params = rawParams && typeof rawParams === "object" ? rawParams : {};
+    const scopeId = typeof params.scopeId === "string" ? params.scopeId.trim() : "";
+    if (!scopeId) throw new Error("scopeId is required");
+    if (typeof params.locale === "string" && params.locale.trim()) {
+      lastUiLocale = params.locale.trim();
+    }
+    const selector = params.taskId ?? params.task;
+    let board;
+    let task;
+    if (params.action === "cancel") {
+      ({ board, task } = await delegator.cancel({ scopeId, task: selector }));
+    } else {
+      const res = await delegator.start({
+        scopeId,
+        tasks: [selector],
+        readOnly: params.readOnly === true,
+      });
+      board = res.board;
+      task = res.tasks[0];
+    }
+    const room = await bridge.enrichRoom(await getGroupRoom(hostDataDir, scopeId));
+    return toJsonSafe({
+      scopeId,
+      board,
+      task,
+      counts: summarizeBoardCounts(board.tasks),
+      brief: formatBoardMarkdownBrief(board, room),
+      sourceMessages: await loadSourceMessagesMap(room, board.tasks),
+    });
+  });
+
   /** Atomic task claim RPC (can also be triggered from UI quick-claim). */
   registerHandler("task.claim", async (rawParams) => {
     if (!settings.autoDispatchOnIdle) {
@@ -1006,44 +1106,58 @@ export async function activate(ctx) {
       isAutoDispatch: false,
       includeClaimInstruction: settings.autoDispatchOnIdle === true,
     });
-    const result = await bridge.postGroupMessage({
-      roomId: room.roomId,
-      content,
-      targetMemberIds: targetMember ? [targetMember.memberId] : undefined,
-      replyToSeq: found.task.sourceMessageSeq ?? undefined,
-      notice: false,
-    });
-    const seq = result?.message?.seq ?? null;
-    let updatedBoard = found.board;
-    if (
-      settings.autoDispatchOnIdle &&
-      found.task.status === "todo" &&
-      params.targetMode !== "leader"
-    ) {
-      const recorded = await store.updateTask(scopeId, found.task.id, {
-        dispatchState: "dispatched",
-        recordDispatch: true,
-        dispatchMessageSeq: seq ?? undefined,
-        actor: "human",
+    try {
+      const result = await bridge.postGroupMessage({
+        roomId: room.roomId,
+        content,
+        targetMemberIds: targetMember ? [targetMember.memberId] : undefined,
+        replyToSeq: found.task.sourceMessageSeq ?? undefined,
+        notice: false,
       });
-      updatedBoard = recorded.board;
-      void dispatcher.syncWatcher().catch(() => undefined);
+      const seq = result?.message?.seq ?? null;
+      let updatedBoard = found.board;
+      if (
+        settings.autoDispatchOnIdle &&
+        found.task.status === "todo" &&
+        params.targetMode !== "leader"
+      ) {
+        const recorded = await store.updateTask(scopeId, found.task.id, {
+          dispatchState: "dispatched",
+          recordDispatch: true,
+          dispatchMessageSeq: seq ?? undefined,
+          actor: "human",
+        });
+        updatedBoard = recorded.board;
+        void dispatcher.syncWatcher().catch(() => undefined);
+      }
+      return toJsonSafe({
+        roomId: room.roomId,
+        action: "dispatched",
+        queued: false,
+        seq,
+        targetName: targetMember ? targetMember.displayName : null,
+        targetMuted: targetMember ? targetMember.status === "muted" : false,
+        targetBusy:
+          targetMember?.runtimeState === "running" || targetMember?.runtimeState === "waiting",
+        awakenedCount: Array.isArray(result?.awakenedMemberIds) ? result.awakenedMemberIds.length : 0,
+        board: updatedBoard,
+        counts: summarizeBoardCounts(updatedBoard.tasks),
+        brief: formatBoardMarkdownBrief(updatedBoard, room),
+        idleCandidates: listIdleCandidates(room, targetMember?.memberId ?? null),
+      });
+    } catch (error) {
+      if (error?.code === "LOCAL_CLI_GROUP_POST_FORBIDDEN") {
+        return toJsonSafe({
+          roomId: room.roomId,
+          action: "blocked_local_cli",
+          blockedByLocalCli: true,
+          errorCode: error.code,
+          error: error.message,
+          bridge: await bridge.getBridgeStatus(),
+        });
+      }
+      throw error;
     }
-    return toJsonSafe({
-      roomId: room.roomId,
-      action: "dispatched",
-      queued: false,
-      seq,
-      targetName: targetMember ? targetMember.displayName : null,
-      targetMuted: targetMember ? targetMember.status === "muted" : false,
-      targetBusy:
-        targetMember?.runtimeState === "running" || targetMember?.runtimeState === "waiting",
-      awakenedCount: Array.isArray(result?.awakenedMemberIds) ? result.awakenedMemberIds.length : 0,
-      board: updatedBoard,
-      counts: summarizeBoardCounts(updatedBoard.tasks),
-      brief: formatBoardMarkdownBrief(updatedBoard, room),
-      idleCandidates: listIdleCandidates(room, targetMember?.memberId ?? null),
-    });
   });
 
   /** Read-only artifact preview RPC (supports http(s) URLs, images, audio/video, Markdown, text/code, and directories). */
@@ -1111,15 +1225,28 @@ export async function activate(ctx) {
         : formatBoardMarkdownBrief(board, room, { compact: true });
     // CodexHost enforces GROUP_NOTICE_MAX_LENGTH = 2000 characters.
     const clipped = content.length > 1950 ? `${content.slice(0, 1949)}…` : content;
-    const result = await bridge.postGroupMessage({
-      roomId: room.roomId,
-      content: clipped,
-      notice: true,
-    });
-    return toJsonSafe({
-      roomId: room.roomId,
-      seq: result?.message?.seq ?? null,
-    });
+    try {
+      const result = await bridge.postGroupMessage({
+        roomId: room.roomId,
+        content: clipped,
+        notice: true,
+      });
+      return toJsonSafe({
+        roomId: room.roomId,
+        seq: result?.message?.seq ?? null,
+      });
+    } catch (error) {
+      if (error?.code === "LOCAL_CLI_GROUP_POST_FORBIDDEN") {
+        return toJsonSafe({
+          roomId: room.roomId,
+          blockedByLocalCli: true,
+          errorCode: error.code,
+          error: error.message,
+          bridge: await bridge.getBridgeStatus(),
+        });
+      }
+      throw error;
+    }
   });
 
   /** Idempotently sync this room's task-board collaboration protocol into `<roomId>.memory.md`. */
@@ -1133,6 +1260,7 @@ export async function activate(ctx) {
       room,
       locale: params.locale,
       autoCollabEnabled: settings.autoDispatchOnIdle === true,
+      backgroundEnabled: settings.backgroundDelegation,
     });
     const result = await bridge.syncMemoryProtocol({
       roomId: room.roomId,
@@ -1151,11 +1279,14 @@ export async function activate(ctx) {
         mcpEnabled: settings.mcpEnabled,
         mcpPort: settings.mcpPort,
         hasToken: Boolean(settings.mcpToken),
+        hasHostClientToken: Boolean(settings.hostClientToken),
         pollIntervalSec: settings.pollIntervalSec,
         defaultAssignLeader: settings.defaultAssignLeader,
         autoDispatchOnIdle: settings.autoDispatchOnIdle,
+        backgroundDelegation: settings.backgroundDelegation,
       },
       dispatcher: dispatcher.getStatus(),
+      delegator: delegator.getStatus(),
       mcp: mcp.getStatus(),
       stdioBridgePath,
     });
@@ -1180,6 +1311,10 @@ export async function activate(ctx) {
     const { persist = true, ...settingPatch } = input;
     const currentStoredRaw = await ctx.readSettings().catch(() => ({}));
     const currentStored = normalizeSettings(currentStoredRaw);
+    // Turning one mode on turns the other off, whichever was on before.
+    if (settingPatch.autoDispatchOnIdle === true && settingPatch.backgroundDelegation === undefined) {
+      settingPatch.backgroundDelegation = false;
+    }
     const merged = normalizeSettings({ ...currentStored, ...settingPatch });
     if (persist !== false && !settingsEqual(currentStored, merged)) {
       await ctx.writeSettings(merged);
@@ -1190,6 +1325,7 @@ export async function activate(ctx) {
 
   return async () => {
     dispatcher.stop();
+    delegator.stop();
     await mcp.stop();
   };
 }

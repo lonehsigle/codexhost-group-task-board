@@ -5,6 +5,7 @@ import {
   GroupTaskDispatcher,
   listIdleCandidates,
 } from "./dispatcher.mjs";
+import { MAX_DELEGATE_TASKS } from "./delegator.mjs";
 import {
   formatMemberLabel,
   getRoomLeader,
@@ -33,7 +34,7 @@ import {
 
 const SERVER_INFO = {
   name: "codexhost-group-task-board",
-  version: "1.8.0",
+  version: "1.9.0",
 };
 const EXPECTED_REVISION = {
   type: "integer",
@@ -478,7 +479,47 @@ function writeJson(res, statusCode, payload, extraHeaders = {}) {
 
 const AUTO_COLLAB_TOOL_NAMES = new Set(["group_task_claim", "group_task_dispatch"]);
 
-export function getMcpToolDefinitions(autoCollabEnabled = false) {
+const DELEGATE_TOOL_DEFINITION = {
+  name: "group_task_delegate",
+  description:
+    "Run assigned board tasks in background sessions outside the group chat, so their process does not enter the room or teammates' context. Each run uses the assignee's agent type, role and workspace, starts with no chat history, and has full access without approval prompts, so put everything it needs in the task detail. After calling this, end your turn: results are written to the task, and the board wakes the leader once when all runs have finished.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      roomId: ROOM_LOCATOR_PROPERTIES.roomId,
+      roomTitle: ROOM_LOCATOR_PROPERTIES.roomTitle,
+      threadId: ROOM_LOCATOR_PROPERTIES.threadId,
+      you: ROOM_LOCATOR_PROPERTIES.you,
+      tasks: {
+        type: "array",
+        items: { type: "string" },
+        minItems: 1,
+        maxItems: MAX_DELEGATE_TASKS,
+        description: "Task UUIDs or '#12' numbers. Every task needs an active assignee.",
+      },
+      action: {
+        type: "string",
+        enum: ["start", "stop"],
+        description: "'start' (default) or 'stop' running tasks.",
+      },
+      readOnly: {
+        type: "boolean",
+        description:
+          "Set true for research or review. Read-only tasks may share a workspace in parallel; others run one at a time per workspace. This is an instruction to the agent, not an enforced sandbox.",
+      },
+      message: { type: "string", description: "Optional extra instructions for these runs." },
+    },
+    required: ["tasks"],
+    additionalProperties: false,
+  },
+};
+
+export function getMcpToolDefinitions(autoCollabEnabled = false, backgroundEnabled = false) {
+  const tools = getModeToolDefinitions(autoCollabEnabled);
+  return backgroundEnabled ? [...tools, DELEGATE_TOOL_DEFINITION] : tools;
+}
+
+function getModeToolDefinitions(autoCollabEnabled) {
   if (autoCollabEnabled) {
     return MCP_TOOL_DEFINITIONS;
   }
@@ -511,30 +552,35 @@ export function getMcpToolDefinitions(autoCollabEnabled = false) {
 function buildLeaderGuidance(room, callerMember, autoCollabEnabled = false) {
   if (!room) return null;
   const leader = getRoomLeader(room);
+  const lightweightNote = room.lightweightActive
+    ? callerMember && leader && callerMember.memberId === leader.memberId
+      ? " Lightweight Mode is active: non-leader teammates only receive messages routed to them, so put essential context and acceptance criteria directly into task details or dispatches."
+      : " Lightweight Mode is active: you only receive messages routed to you—consult group_task_list or group_board_brief when you need room-wide context."
+    : "";
   if (!autoCollabEnabled) {
     if (!leader) {
       return "Peer-to-peer mode (manual collaboration): teammates coordinate directly in Group Chat and update the shared task board. Use plain names without '@' in status summaries; write '@Name' only when waking the next actor.";
     }
     const leaderName = formatMemberLabel(leader);
     if (callerMember && callerMember.memberId === leader.memberId) {
-      return `Leader mode (manual collaboration): you (${leaderName}) are the room leader. Break down tasks on the board with blockedBy for ordered steps, assign owners, and @mention members in Group Chat when ready.`;
+      return `Leader mode (manual collaboration): you (${leaderName}) are the room leader. Break down tasks on the board with blockedBy for ordered steps, assign owners, and @mention members in Group Chat when ready.${lightweightNote}`;
     }
     if (leader.status === "muted") {
-      return `Leader mode (manual collaboration): ${leaderName} is the room leader (currently muted). Update your tasks on the board and post a concise status without @mentioning other teammates.`;
+      return `Leader mode (manual collaboration): ${leaderName} is the room leader (currently muted). Update your tasks on the board and post a concise status without @mentioning other teammates.${lightweightNote}`;
     }
-    return `Leader mode (manual collaboration): ${leaderName} is the room leader. Update the board as you work and only @mention ${leaderName} for handoff/review—never @mention other non-leader teammates (use [[NO_REPLY]] if no reply is needed).`;
+    return `Leader mode (manual collaboration): ${leaderName} is the room leader. Update the board as you work and only @mention ${leaderName} for handoff/review—never @mention other non-leader teammates (use [[NO_REPLY]] if no reply is needed).${lightweightNote}`;
   }
   if (!leader) {
     return "Peer-to-peer mode: call group_task_claim to atomically claim ready work (use group_task_dispatch mode='auto' to queue tasks for busy teammates until idle). Use plain names without '@' in status summaries; write '@Name' only when waking the next actor.";
   }
   const leaderName = formatMemberLabel(leader);
   if (callerMember && callerMember.memberId === leader.memberId) {
-    return `Leader mode: you (${leaderName}) are the room leader. Break down tasks on the board with blockedBy for ordered steps. If a teammate is currently working/waiting and cannot claim new work immediately, create/dispatch their task with dispatch='queue' or group_task_dispatch(mode='auto') so it sits cleanly on the board and auto-dispatches once they finish—or reassign to an idle teammate.`;
+    return `Leader mode: you (${leaderName}) are the room leader. Break down tasks on the board with blockedBy for ordered steps. If a teammate is currently working/waiting and cannot claim new work immediately, create/dispatch their task with dispatch='queue' or group_task_dispatch(mode='auto') so it sits cleanly on the board and auto-dispatches once they finish—or reassign to an idle teammate.${lightweightNote}`;
   }
   if (leader.status === "muted") {
-    return `Leader mode: ${leaderName} is the room leader (currently muted). Claim your ready tasks via group_task_claim, update the board on completion (checking nextClaimableForActor), and post a concise status without @mentioning other teammates.`;
+    return `Leader mode: ${leaderName} is the room leader (currently muted). Claim your ready tasks via group_task_claim, update the board on completion (checking nextClaimableForActor), and post a concise status without @mentioning other teammates.${lightweightNote}`;
   }
-  return `Leader mode: ${leaderName} is the room leader. Call group_task_claim before starting queued work; when done, call group_task_update(status='done') and check returned nextClaimableForActor for queued follow-up tasks assigned to you. Only @mention ${leaderName} for handoff/review—never @mention other non-leader teammates (use [[NO_REPLY]] if no reply is needed).`;
+  return `Leader mode: ${leaderName} is the room leader. Call group_task_claim before starting queued work; when done, call group_task_update(status='done') and check returned nextClaimableForActor for queued follow-up tasks assigned to you. Only @mention ${leaderName} for handoff/review—never @mention other non-leader teammates (use [[NO_REPLY]] if no reply is needed).${lightweightNote}`;
 }
 
 export class McpTaskServer {
@@ -542,6 +588,7 @@ export class McpTaskServer {
   #hostDataDir;
   #bridge;
   #dispatcher;
+  #delegator;
   #isAutoCollabEnabled;
   #server = null;
   #port = 0;
@@ -552,7 +599,15 @@ export class McpTaskServer {
   #httpSessions = new Set();
   #lifecycleQueue = Promise.resolve();
 
-  constructor({ store, hostDataDir, bridge = null, dispatcher = null, isAutoCollabEnabled = null }) {
+  constructor({
+    store,
+    hostDataDir,
+    bridge = null,
+    dispatcher = null,
+    delegator = null,
+    isAutoCollabEnabled = null,
+  }) {
+    this.#delegator = delegator;
     this.#store = store;
     this.#hostDataDir = hostDataDir;
     this.#bridge = bridge;
@@ -580,6 +635,10 @@ export class McpTaskServer {
       activeSseSessions: this.#sseClients.size,
       collaborationMode: this.#isAutoCollabEnabled() ? "auto_dispatch" : "manual",
     });
+  }
+
+  #isBackgroundEnabled() {
+    return Boolean(this.#delegator?.getStatus().enabled);
   }
 
   notifyToolsChanged() {
@@ -769,6 +828,8 @@ export class McpTaskServer {
             title: room.title,
             defaultCwd: room.defaultCwd,
             mode: room.mode,
+            lightweightMode: room.lightweightMode === true,
+            lightweightActive: room.lightweightActive === true,
             leader: leader
               ? {
                   memberId: leader.memberId,
@@ -819,6 +880,7 @@ export class McpTaskServer {
                 .join(", ");
               const badges = [];
               if (item.leader) badges.push(`leader:${item.leader.displayName}`);
+              if (item.lightweightActive) badges.push("lightweight");
               if (autoCollabEnabled && item.counts.queued > 0) badges.push(`queued:${item.counts.queued}`);
               if (item.relayPaused) badges.push("RELAY_PAUSED");
               if (item.counts.needsHuman > 0) badges.push(`NEEDS_HUMAN:${item.counts.needsHuman}`);
@@ -837,7 +899,14 @@ export class McpTaskServer {
       const board = await this.#store.getBoard(scopeId);
       const counts = summarizeBoardCounts(board.tasks);
       const brief = formatBoardMarkdownBrief(board, room);
-      const guidance = buildLeaderGuidance(room, callerMember, autoCollabEnabled);
+      const guidance = [
+        buildLeaderGuidance(room, callerMember, autoCollabEnabled),
+        room && this.#isBackgroundEnabled() && (!getRoomLeader(room) || callerMember?.isLeader)
+          ? "Background delegation is on: for independent work whose process need not appear in the group, create the tasks and call group_task_delegate, then end your turn."
+          : null,
+      ]
+        .filter(Boolean)
+        .join(" ") || null;
       const memoryInfo =
         room && args.includeMemory === true
           ? await readGroupMemoryInfo(this.#hostDataDir, room.roomId, room)
@@ -893,7 +962,7 @@ export class McpTaskServer {
       if (room) {
         const leader = getRoomLeader(room);
         lines.push(
-          `- **Mode**: ${leader ? `Leader Mode (Leader: ${leader.displayName}${leader.status === "muted" ? ", muted" : ""})` : "Peer-to-Peer"} · relayPaused=${room.relayPaused} · lastSeq=${room.lastSeq} · memoryVersion=${room.memoryVersion}`,
+          `- **Mode**: ${leader ? `Leader Mode (Leader: ${leader.displayName}${leader.status === "muted" ? ", muted" : ""}${room.lightweightActive ? ", Lightweight Mode" : ""})` : "Peer-to-Peer"} · relayPaused=${room.relayPaused} · lastSeq=${room.lastSeq} · memoryVersion=${room.memoryVersion}`,
         );
         if (guidance) lines.push(`- **Collaboration rule**: ${guidance}`);
         if (activeMembers.length > 0) {
@@ -1097,6 +1166,11 @@ export class McpTaskServer {
         ...(autoCollabEnabled || (t.dispatchState && t.dispatchState !== "none")
           ? [
               `- **Dispatch / Claim State**: ${t.dispatchState}${t.queueReason ? ` (reason: ${t.queueReason})` : ""}${t.dispatchMessageSeq ? ` · dispatch msg #${t.dispatchMessageSeq}` : ""}${t.claimedAt ? ` · claimed at ${t.claimedAt}` : ""}`,
+            ]
+          : []),
+        ...(t.background
+          ? [
+              `- **Background run**: ${t.background.state}${t.background.queueReason ? ` (${t.background.queueReason})` : ""}${t.background.outcome ? ` · stated result: ${t.background.outcome}` : ""}${t.background.threadId ? ` · thread ${t.background.threadId}` : ""}${t.background.reportPath ? ` · full report: \`${t.background.reportPath}\`` : ""}`,
             ]
           : []),
         `- **Created by**: ${creatorName} at ${t.createdAt} (last updated by ${resolveActorDisplay(t.updatedBy, room)})`,
@@ -1446,6 +1520,49 @@ export class McpTaskServer {
       };
     }
 
+    if (name === "group_task_delegate") {
+      if (!this.#delegator) throw new Error("Background delegation is unavailable in this server configuration.");
+      const leader = room ? getRoomLeader(room) : null;
+      if (leader && callerMember && callerMember.memberId !== leader.memberId) {
+        throw new Error(`Only the group leader (${leader.displayName}) can delegate background tasks in this room.`);
+      }
+      const actor = callerMember ? formatMemberLabel(callerMember) : "agent";
+      if (args.action === "stop") {
+        const stopped = [];
+        for (const selector of Array.isArray(args.tasks) ? args.tasks : []) {
+          stopped.push(await this.#delegator.cancel({ scopeId, task: selector, actor }));
+        }
+        return {
+          text: stopped
+            .map(({ task, cancelled }) =>
+              cancelled
+                ? `Stopped background task #${task.shortId} "${task.title}".`
+                : `Task #${task.shortId} was not running in the background (status: ${task.status}).`,
+            )
+            .join("\n"),
+          structured: { scopeId, tasks: stopped.map(({ task }) => task) },
+        };
+      }
+      const { board, tasks } = await this.#delegator.start({
+        scopeId,
+        tasks: args.tasks,
+        readOnly: args.readOnly === true,
+        message: typeof args.message === "string" ? args.message : null,
+        actor,
+      });
+      return {
+        text: [
+          `Queued ${tasks.length} background task(s): ${tasks.map((task) => `#${task.shortId}`).join(", ")} (board v${board.boardVersion}).`,
+          "End your turn now; do not poll. The board wakes the leader once when they have finished.",
+        ].join("\n"),
+        structured: {
+          scopeId,
+          boardVersion: board.boardVersion,
+          tasks: tasks.map((task) => ({ id: task.id, shortId: task.shortId, title: task.title })),
+        },
+      };
+    }
+
     if (name === "group_task_update") {
       const patch = { ...args };
       if (args.assignee !== undefined && args.assignee !== null) {
@@ -1645,7 +1762,9 @@ export class McpTaskServer {
           return {
             jsonrpc: "2.0",
             id,
-            result: { tools: getMcpToolDefinitions(Boolean(this.#isAutoCollabEnabled())) },
+            result: {
+              tools: getMcpToolDefinitions(Boolean(this.#isAutoCollabEnabled()), this.#isBackgroundEnabled()),
+            },
           };
         case "tools/call": {
           const toolName = typeof msg.params?.name === "string" ? msg.params.name : "";

@@ -1,6 +1,6 @@
 # Group Task Board (MCP) — CodexHost 群聊任务协同看板插件
 
-面向 [CodexHost](https://github.com/BytePioneer-AI/codex-host) 多 Agent 群聊（兼容 v0.37 至最新 v0.55+，含领队模式、原生子智能体运行态、交互式问答回执、共享群记忆、私聊密语可见性隔离、无项目工作区、成员独立 Worktree、会话重置/重绑、实时群聊推送、Slim `<codexhost_group>` 信封与右侧工作区栏）的独立统一 Host 扩展（`manifestVersion: 2`，支持 **Codex Desktop** 与 **CH Web**），零第三方依赖、零侵入主干代码。
+面向 [CodexHost](https://github.com/BytePioneer-AI/codex-host) 多 Agent 群聊（兼容 v0.37 至最新 v0.65+，含轻量协作模式 `lightweightMode` 与定向收信 `recipientMemberIds`、领队模式、原生子智能体运行态、交互式问答回执、共享群记忆、私聊密语可见性隔离、无项目工作区、成员独立 Worktree、会话重置/重绑、实时群聊推送、Slim `<codexhost_group>` 信封与右侧工作区栏）的独立统一 Host 扩展（`manifestVersion: 2`，支持 **Codex Desktop** 与 **CH Web**），零第三方依赖、零侵入主干代码。
 
 将多 Agent 群聊中的**过程流（消息时间线）**与**执行状态面（共享任务看板）**彻底解耦——显著降低人类审阅的信息密度占用，并通过标准本地 **MCP Server** 与官方本机群聊接口让人类和所有群成员 Agent 实时共享任务归属、串行依赖、阻塞卡点与交付产物。
 
@@ -9,6 +9,32 @@
 | 群聊右侧工作区栏原地任务看板 | 任务详情与 Markdown 预览 / 关联产物 | 跨端多群指挥台与 MCP 一键接入 |
 | --- | --- | --- |
 | ![群聊右侧栏任务看板](assets/screenshot-sidebar.png) | ![任务详情与产物](assets/screenshot-detail.png) | ![跨群指挥台与 MCP 接入](assets/screenshot-page.png) |
+
+## v1.9.0 后台委派正式发布 & CodexHost v0.65+ 轻量协作全面适配
+
+### 1. 后台委派（Background Delegation）
+
+在右侧栏或跨群指挥台顶部打开「后台委派」后，可以把任务派到群外的独立会话执行。过程不进群聊，全部结束后看板只唤醒领队一次，由领队在群里汇总。默认关闭，与「自动派发协作」二选一。
+
+- **怎么用**：在任务卡点「后台执行」或「后台只读执行」，或由领队调用 MCP 工具 `group_task_delegate`（开启后才出现）。任务须先指派给本机的在群成员。
+- **沿用什么**：成员的 Harness、角色和工作目录。新会话看不到群聊内容，请把所需信息写进任务详情；前置任务的结论和产物路径会自动带上。
+- **权限**：CodexHost 以完全访问权限运行这类会话，不逐项请求批准，也不受成员自身权限模式约束。「只读」是写给 Agent 的要求，不是强制限制。
+- **并行**：同一工作目录（含上下级目录）一次只运行一个可写任务，只读任务不受此限；最多同时运行 4 个。前置任务未完成或群接力已暂停时，任务会排队。
+- **结果**：会话写明「完成」时任务标为已完成，写明「受阻」时标为阻塞并提示待你协助，没有说明时保持进行中等待核对。卡片只留结论，完整报告自动存入同机外脑知识库（`group-knowledge-base`）的暂存区；未安装、离线或开启 Token 保护时自动降级存到本插件的 `reports/` 目录。
+- **提问和失败**：显示在卡片上，可直接打开会话处理。等待你回答的任务不会拖住其他任务的回执。
+- **重启**：运行状态保存在任务中，插件或 Host 重启后以幂等 `requestId` 继续跟踪，不会重复启动会话。关闭开关不影响正在运行的任务。
+
+暂不支持：远端成员、沿用成员的模型与权限、返修时继续原会话。
+
+### 2. CodexHost v0.65+ 轻量协作模式与外部客户端契约适配
+
+- **轻量协作模式（`lightweightMode` / `recipientMemberIds`）**：完整解析 CodexHost PR `#2901`/`#2902` 引入的轻量协作模式开关与定向收信列表；群聊 HUD 与跨群侧栏显示「轻量协作」标识，待唤醒推断（`derivePendingWakeMemberIds`）严格忽略未路由给非领队成员的群消息，`group_rooms_list` / `group_room_context` 与同步进群记忆的协作协议自动附带轻量模式协作指引。
+- **结构化群消息兼容**：安全解析 v0.56–v0.65+ 新增的 `systemNotice`、`schedule`、`uiCardId`、`source: "direct_turn"`、`createdByThreadId` 及 `custom:<filename>` 群头像，并将系统通知排除在待唤醒判断之外。
+- **v0.65+ 显式具名 `dispatch` 客户端令牌（`hostClientToken`）**：CodexHost v0.65+ 出于安全边界禁止默认 `local-cli` 凭据调用 `/v1/group/post`（发群跟进、发群公告、自动派发与后台委派领队回执）。本版本正式支持官方具名外部客户端鉴权：
+  ```sh
+  codexhost client add group-task-board --scope dispatch
+  ```
+  将生成的 `chc_...` 令牌填入扩展设置 `hostClientToken`、跨群指挥台「发群令牌」表单或环境变量 `CODEXHOST_CLIENT_TOKEN` 即可恢复全部群发能力（同步群记忆、启动/读取/取消后台委派仍可继续零配置通过本机凭据完成；旧版宿主保持免配置兼容）。
 
 ## v1.8.0 对照 CodexHost v0.55.0 源码修正协作行为
 

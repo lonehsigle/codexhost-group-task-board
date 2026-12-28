@@ -305,6 +305,9 @@ function normalizeRoom(raw, expectedId) {
           ? raw.createdAt
           : "",
     mode: effectiveLeaderMemberId ? "leader" : "peer",
+    lightweightMode: raw.lightweightMode === true,
+    lightweightActive: raw.lightweightMode === true && Boolean(effectiveLeaderMemberId),
+    createdByThreadId: normalizeThreadId(raw.createdByThreadId) || null,
     leaderMemberId: effectiveLeaderMemberId,
     leaderDisplayName: activeLeader ? activeLeader.displayName : null,
     leaderMuted: activeLeader ? activeLeader.status === "muted" : false,
@@ -782,6 +785,37 @@ function formatInteractionAnswerExcerpt(answer) {
   return `[Q&A · ${answer.memberName}] ${parts.join(" | ")}`;
 }
 
+function sanitizeSystemNotice(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const kind = typeof raw.kind === "string" && raw.kind.trim() ? raw.kind.trim() : "";
+  if (!kind) return null;
+  const out = { kind };
+  if (typeof raw.memberId === "string" && raw.memberId.trim()) out.memberId = raw.memberId.trim();
+  if (typeof raw.memberName === "string" && raw.memberName.trim()) out.memberName = raw.memberName.trim();
+  if (Number.isInteger(raw.limit) && raw.limit >= 0) out.limit = raw.limit;
+  return out;
+}
+
+function sanitizeScheduleInfo(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const id = typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : "";
+  if (!id) return null;
+  return {
+    id,
+    name: typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : null,
+    runId: typeof raw.runId === "string" && raw.runId.trim() ? raw.runId.trim() : null,
+    runNumber: Number.isInteger(raw.runNumber) && raw.runNumber > 0 ? raw.runNumber : null,
+  };
+}
+
+function formatSystemNoticeExcerpt(notice) {
+  if (!notice?.kind) return "";
+  if (notice.kind === "member_reply_failed" && notice.memberName) {
+    return `[System · reply failed: ${notice.memberName}]`;
+  }
+  return `[System · ${notice.kind}]`;
+}
+
 function sanitizeStoredMessage(raw, maxExcerptLength = 280) {
   if (!raw || typeof raw !== "object") return null;
   if (!Number.isInteger(raw.seq) || raw.seq <= 0) return null;
@@ -798,8 +832,16 @@ function sanitizeStoredMessage(raw, maxExcerptLength = 280) {
           ? "System"
           : "User";
   const interactionAnswer = sanitizeInteractionAnswer(raw.interactionAnswer);
+  const systemNotice = sanitizeSystemNotice(raw.systemNotice);
+  const schedule = sanitizeScheduleInfo(raw.schedule);
+  const uiCardId =
+    typeof raw.uiCardId === "string" && raw.uiCardId.trim() ? raw.uiCardId.trim() : null;
+  const source = raw.source === "direct_turn" ? "direct_turn" : null;
   const rawCleanContent = stripGroupMentionLinks(typeof raw.content === "string" ? raw.content : "").trim();
-  const cleanContent = rawCleanContent || formatInteractionAnswerExcerpt(interactionAnswer);
+  const cleanContent =
+    rawCleanContent ||
+    formatInteractionAnswerExcerpt(interactionAnswer) ||
+    formatSystemNoticeExcerpt(systemNotice);
   const excerpt =
     cleanContent.length > maxExcerptLength
       ? `${cleanContent.slice(0, Math.max(1, maxExcerptLength - 1)).trimEnd()}…`
@@ -822,6 +864,9 @@ function sanitizeStoredMessage(raw, maxExcerptLength = 280) {
   const visibleToMemberIds = Array.isArray(raw.visibleToMemberIds)
     ? raw.visibleToMemberIds.filter((id) => typeof id === "string" && id.trim()).slice(0, 64)
     : null;
+  const recipientMemberIds = Array.isArray(raw.recipientMemberIds)
+    ? raw.recipientMemberIds.filter((id) => typeof id === "string" && id.trim()).slice(0, 64)
+    : null;
   const isPrivate = visibleToMemberIds !== null;
 
   return {
@@ -836,6 +881,11 @@ function sanitizeStoredMessage(raw, maxExcerptLength = 280) {
     mentionAll: raw.mentionAll === true,
     isPrivate,
     visibleToMemberIds,
+    recipientMemberIds,
+    source,
+    schedule,
+    systemNotice,
+    uiCardId,
     interactionAnswer,
     excerpt,
     attachments,
@@ -982,11 +1032,25 @@ export async function derivePendingWakeMemberIds(hostDataDir, room, isBusy = () 
 
   for (const member of candidates) {
     const busy = isBusy(member);
+    const routedOnly =
+      room.lightweightActive === true &&
+      Boolean(room.leaderMemberId) &&
+      member.memberId !== room.leaderMemberId;
     const queued = messages.some((msg) => {
       if (msg.seq <= Math.max(member.lastDeliveredSeq, member.joinedAtSeq)) return false;
-      if (msg.senderType === "system" || msg.senderMemberId === member.memberId) return false;
+      if (msg.senderType === "system" || msg.systemNotice || msg.senderMemberId === member.memberId) return false;
       if (member.steeredSeqs.includes(msg.seq)) return false;
       if (msg.visibleToMemberIds && !msg.visibleToMemberIds.includes(member.memberId)) return false;
+      if (
+        routedOnly &&
+        Array.isArray(msg.recipientMemberIds) &&
+        !msg.recipientMemberIds.includes(member.memberId) &&
+        !msg.mentionAll &&
+        !msg.mentionedMemberIds.includes(member.memberId) &&
+        !(msg.visibleToMemberIds && msg.visibleToMemberIds.includes(member.memberId))
+      ) {
+        return false;
+      }
       if (!busy && now - (Date.parse(msg.createdAt) || 0) > PENDING_WAKE_IDLE_MAX_AGE_MS) return false;
       const mentioned = msg.mentionAll || msg.mentionedMemberIds.includes(member.memberId);
       if (msg.senderType === "user") {
