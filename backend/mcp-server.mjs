@@ -34,7 +34,7 @@ import {
 
 const SERVER_INFO = {
   name: "codexhost-group-task-board",
-  version: "1.9.0",
+  version: "1.10.0",
 };
 const EXPECTED_REVISION = {
   type: "integer",
@@ -860,6 +860,8 @@ export class McpTaskServer {
               pendingKind: m.pendingKind ?? null,
               hasPendingWake: m.hasPendingWake === true,
               lastTurnFailed: m.lastTurnFailed === true,
+              replyFailureCount: m.replyFailureCount ?? 0,
+              replyFailureTriggerSeq: m.replyFailureTriggerSeq ?? null,
             })),
           };
         }),
@@ -875,6 +877,7 @@ export class McpTaskServer {
                   if (m.status === "muted") flags.push("muted");
                   if (m.runtimeState === "running") flags.push("working");
                   else if (m.runtimeState === "waiting") flags.push("waiting");
+                  if ((m.replyFailureCount ?? 0) > 0) flags.push(`reply_failures:${m.replyFailureCount}`);
                   return flags.length > 0 ? `${m.displayName} [${flags.join("/")}]` : m.displayName;
                 })
                 .join(", ");
@@ -978,6 +981,7 @@ export class McpTaskServer {
               else flags.push("idle");
               if ((m.activeSubagentCount ?? 0) > 0) flags.push(`subagents:${m.activeSubagentCount}`);
               if (m.hasPendingWake) flags.push("wake_queued");
+              if ((m.replyFailureCount ?? 0) > 0) flags.push(`reply_failures:${m.replyFailureCount}`);
               if (m.lastTurnFailed) flags.push("last_turn_failed");
               if (wl.inProgressCount > 0) flags.push(`in_progress:${wl.inProgressCount}`);
               if (autoCollabEnabled && wl.queuedCount > 0) flags.push(`queued:${wl.queuedCount}`);

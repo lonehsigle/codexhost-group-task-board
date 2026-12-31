@@ -12,7 +12,7 @@
   --gtb-r-sm: 4px;
 
   /* Light theme surfaces & hairline borders */
-  --gtb-bg: var(--cx-page-bg, #ffffff);
+  --gtb-bg: var(--cx-page-bg, var(--codexhost-resolved-surface-bg, #ffffff));
   --gtb-surface: var(--cx-page-surface, rgba(15, 23, 42, 0.028));
   --gtb-surface-hover: rgba(15, 23, 42, 0.055);
   --gtb-card-bg: var(--cx-page-bg, #ffffff);
@@ -85,7 +85,7 @@
 [data-color-scheme="dark"] .gtbp-wrap:not([data-color-scheme="light"]) .gtb-shell,
 [data-theme="dark"] .gtbp-wrap:not([data-color-scheme="light"]),
 [data-theme="dark"] .gtbp-wrap:not([data-color-scheme="light"]) .gtb-shell {
-  --gtb-bg: var(--cx-page-bg, #0f172a);
+  --gtb-bg: var(--cx-page-bg, var(--codexhost-resolved-surface-bg, #0f172a));
   --gtb-surface: var(--cx-page-surface, rgba(248, 250, 252, 0.04));
   --gtb-surface-hover: rgba(248, 250, 252, 0.075);
   --gtb-card-bg: rgba(248, 250, 252, 0.028);
@@ -155,7 +155,7 @@
 :host-context([data-theme="dark"]) .gtbp-wrap:not([data-color-scheme="light"]) .gtb-shell,
 :host-context(.dark) .gtbp-wrap:not([data-color-scheme="light"]),
 :host-context(.dark) .gtbp-wrap:not([data-color-scheme="light"]) .gtb-shell {
-  --gtb-bg: var(--cx-page-bg, #0f172a);
+  --gtb-bg: var(--cx-page-bg, var(--codexhost-resolved-surface-bg, #0f172a));
   --gtb-surface: var(--cx-page-surface, rgba(248, 250, 252, 0.04));
   --gtb-surface-hover: rgba(248, 250, 252, 0.075);
   --gtb-card-bg: rgba(248, 250, 252, 0.028);
@@ -216,7 +216,7 @@
   :host(:not([data-color-scheme="light"]):not([data-cx-color-scheme="light"])),
   .gtbp-wrap:not([data-color-scheme="light"]):not([data-cx-color-scheme="light"]),
   .gtbp-wrap:not([data-color-scheme="light"]):not([data-cx-color-scheme="light"]) .gtb-shell {
-  --gtb-bg: var(--cx-page-bg, #0f172a);
+  --gtb-bg: var(--cx-page-bg, var(--codexhost-resolved-surface-bg, #0f172a));
   --gtb-surface: var(--cx-page-surface, rgba(248, 250, 252, 0.04));
   --gtb-surface-hover: rgba(248, 250, 252, 0.075);
   --gtb-card-bg: rgba(248, 250, 252, 0.028);
@@ -1818,6 +1818,24 @@
   font-variant-numeric: tabular-nums;
   background: var(--gtb-accent-bg);
   color: var(--gtb-accent-fg);
+}
+
+.gtb-reply-fail-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 4px;
+  border-radius: var(--gtb-r-sm);
+  font-size: 10px;
+  font-weight: 650;
+  line-height: 15px;
+  font-variant-numeric: tabular-nums;
+  background: var(--gtb-red-bg);
+  color: var(--gtb-red-fg);
+  border: 1px solid var(--gtb-red-border);
+}
+
+.gtb-member-chip.has-reply-failure {
+  border-color: var(--gtb-red-border);
 }
 
 .gtb-filter-pill.is-active .gtb-pill-count,

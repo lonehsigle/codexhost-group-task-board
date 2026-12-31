@@ -781,6 +781,9 @@ export function mountTaskBoardView({
       if (m.runtimeState === "running") tags.push(t("hud.memberWorking"));
       else if (m.runtimeState === "waiting") tags.push(t("hud.memberWaiting"));
       else if (m.status !== "muted") tags.push(t("hud.memberIdle"));
+      if ((m.replyFailureCount ?? 0) > 0) {
+        tags.push(t("hud.memberReplyFailure", { count: m.replyFailureCount }));
+      }
       if (wl && wl.open > 0) tags.push(`${wl.open}`);
       const prefix = m.isLeader ? "★ " : "";
       const suffix = tags.length > 0 ? ` [${tags.join(" · ")}]` : "";
@@ -998,9 +1001,13 @@ export function mountTaskBoardView({
                   subCount > 0
                     ? `${t("hud.subagentsBadge", { count: subCount })}${subNames.length > 0 ? `: ${subNames.join(", ")}` : ""}`
                     : "";
+                const replyFailCount = Number(m.replyFailureCount) || 0;
+                const replyFailDesc =
+                  replyFailCount > 0 ? t("hud.memberReplyFailure", { count: replyFailCount }) : "";
                 const extraDesc = [
                   statusDesc,
                   subDesc,
+                  replyFailDesc,
                   m.hasPendingWake ? t("hud.memberWakeQueued") : "",
                   m.lastTurnFailed ? t("hud.memberLastTurnFailed") : "",
                   state.autoDispatchOnIdle && wl.queued > 0 ? t("hud.queuedBadge", { count: wl.queued }) : "",
@@ -1011,12 +1018,13 @@ export function mountTaskBoardView({
                 const navBtn = onNavigateThread
                   ? `<span class="gtb-member-jump" data-gtb-open-thread="${escapeHtml(m.threadId)}" title="${escapeHtml(t("hud.openThread", { name: m.displayName }))}">↗</span>`
                   : "";
-                return `<button type="button" class="gtb-member-chip${state.memberFilterId === m.memberId ? " is-active" : ""}${m.status === "muted" ? " is-muted" : ""}${rtClass}" data-gtb-member-filter="${escapeHtml(m.memberId)}" aria-pressed="${state.memberFilterId === m.memberId ? "true" : "false"}" title="${escapeHtml(extraDesc)}">
+                return `<button type="button" class="gtb-member-chip${state.memberFilterId === m.memberId ? " is-active" : ""}${m.status === "muted" ? " is-muted" : ""}${replyFailCount > 0 ? " has-reply-failure" : ""}${rtClass}" data-gtb-member-filter="${escapeHtml(m.memberId)}" aria-pressed="${state.memberFilterId === m.memberId ? "true" : "false"}" title="${escapeHtml(extraDesc)}">
                   <span class="gtb-member-dot" style="background:${escapeHtml(color)}"></span>
                   ${m.isLeader ? '<span class="gtb-leader-star">★</span>' : ""}
                   <span class="gtb-member-name">${escapeHtml(m.displayName)}</span>
                   ${m.runtimeState === "running" ? '<span class="gtb-rt-dot is-running"></span>' : ""}
                   ${m.runtimeState === "waiting" ? '<span class="gtb-rt-dot is-waiting"></span>' : ""}
+                  ${replyFailCount > 0 ? `<span class="gtb-reply-fail-badge" title="${escapeHtml(replyFailDesc)}">!${replyFailCount}</span>` : ""}
                   ${subCount > 0 ? `<span class="gtb-subagent-badge" title="${escapeHtml(subDesc)}">+${subCount}</span>` : ""}
                   ${wl.open > 0 ? `<span class="gtb-pill-count">${wl.open}</span>` : ""}
                   ${navBtn}

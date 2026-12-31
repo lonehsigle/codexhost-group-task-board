@@ -195,6 +195,19 @@ function normalizeMember(raw, roomLastSeq, leaderMemberId) {
   const steeredSeqs = Array.isArray(raw.steeredSeqs)
     ? [...new Set(raw.steeredSeqs.filter((n) => Number.isInteger(n) && n > 0))].slice(0, 64)
     : [];
+  // CodexHost v0.70.0 PR #3556: persisted consecutive public-reply failure counter per member
+  const rawReplyFailure =
+    raw.replyFailure && typeof raw.replyFailure === "object" ? raw.replyFailure : null;
+  const replyFailureCount =
+    Number.isInteger(rawReplyFailure?.count) && rawReplyFailure.count > 0
+      ? rawReplyFailure.count
+      : 0;
+  const replyFailureTriggerSeq =
+    replyFailureCount > 0 &&
+    Number.isInteger(rawReplyFailure?.triggerSeq) &&
+    rawReplyFailure.triggerSeq > 0
+      ? rawReplyFailure.triggerSeq
+      : null;
 
   return {
     memberId,
@@ -209,6 +222,8 @@ function normalizeMember(raw, roomLastSeq, leaderMemberId) {
     projectless,
     threadCreatedByRoom,
     steeredSeqs,
+    replyFailureCount,
+    replyFailureTriggerSeq,
     status,
     note,
     roleSlug,

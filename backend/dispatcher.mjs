@@ -34,7 +34,11 @@ export function listIdleCandidates(room, excludeMemberId = null) {
         (m.runtimeState ?? "idle") === "idle" &&
         m.memberId !== excludeMemberId,
     )
-    .sort((a, b) => (a.isLeader ? 1 : 0) - (b.isLeader ? 1 : 0))
+    .sort(
+      (a, b) =>
+        ((a.replyFailureCount ?? 0) > 0 ? 1 : 0) - ((b.replyFailureCount ?? 0) > 0 ? 1 : 0) ||
+        (a.isLeader ? 1 : 0) - (b.isLeader ? 1 : 0),
+    )
     .map((m) => ({
       memberId: m.memberId,
       displayName: m.displayName,
@@ -42,6 +46,7 @@ export function listIdleCandidates(room, excludeMemberId = null) {
       isLeader: m.isLeader,
       roleName: m.roleName ?? null,
       note: m.note ?? null,
+      replyFailureCount: m.replyFailureCount ?? 0,
     }));
 }
 
