@@ -24,6 +24,44 @@ const MAX_HOST_ROUTE_LENGTH = 2_048;
 const DEFAULT_EXTERNAL_CLIENT_PORT = 4398;
 export const LOCAL_CLI_GROUP_POST_FORBIDDEN_CODE = "LOCAL_CLI_GROUP_POST_FORBIDDEN";
 
+export const KNOWN_HARNESS_LABELS = {
+  codex: "Codex",
+  "codex-usage": "Codex",
+  "claude-code": "Claude Code",
+  opencode: "OpenCode",
+  "deepseek-harness": "DeepSeek Harness",
+  codebuddy: "CodeBuddy",
+  "command-code": "Command Code",
+  devin: "Devin",
+  pi: "Pi",
+  omp: "Oh My Pi",
+  zcode: "ZCode",
+  "gemini-cli": "Gemini CLI",
+  hermes: "Hermes",
+  antigravity: "Antigravity",
+  "cursor-cli": "Cursor CLI",
+  "kimi-code": "Kimi Code",
+  "kiro-cli": "Kiro CLI",
+  "minimax-code": "MiniMax Code",
+  doubao: "Doubao",
+  workbuddy: "WorkBuddy",
+  "workbuddy-cn": "WorkBuddy CN",
+  qoder: "Qoder",
+  "qoder-cn": "Qoder CN",
+  "qwen-code": "Qwen Code",
+  copilot: "GitHub Copilot",
+  grok: "Grok",
+  "grok-bot": "Grok Bot",
+  muse: "Muse Code",
+  "muse-app": "Meta Muse",
+};
+
+export function formatFallbackHarnessLabel(harnessId) {
+  const key = String(harnessId ?? "").trim();
+  if (!key) return null;
+  return KNOWN_HARNESS_LABELS[key.toLowerCase()] ?? null;
+}
+
 function validateLoopbackEndpoint(rawEndpoint) {
   if (typeof rawEndpoint !== "string" || !rawEndpoint.trim()) return null;
   let endpoint;
@@ -450,6 +488,8 @@ export class HostGroupBridge {
     if (Array.isArray(snapshot.sessions)) {
       for (const session of snapshot.sessions) {
         if (!session || typeof session.threadId !== "string") continue;
+        // Isolate cross-device Peer thread IDs (`peer:<hostId>:...`) from local room runtime state
+        if (session.threadId.startsWith("peer:")) continue;
         const pending =
           session.state === "waiting" ? latestPendingByThread.get(session.threadId)?.kind ?? "approval" : null;
         const parentThreadId =
@@ -578,7 +618,7 @@ export class HostGroupBridge {
         let harnessName = runtime?.harnessName ?? null;
         if (!harnessName && member.harnessId) {
           const described = await this.describeHarness(member.harnessId);
-          harnessName = described?.name ?? null;
+          harnessName = described?.name ?? formatFallbackHarnessLabel(member.harnessId);
         }
         const activeSubagents = Array.isArray(runtime?.activeSubagents) ? runtime.activeSubagents : [];
         return {

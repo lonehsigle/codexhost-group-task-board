@@ -75,6 +75,79 @@ const EYE_ICON_SVG =
   '<circle cx="8" cy="8" r="1.75" stroke="currentColor" stroke-width="1.4"/>' +
   "</svg>";
 
+const SEARCH_ICON_SVG =
+  '<svg class="gtb-search-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">' +
+  '<circle cx="7.25" cy="7.25" r="4.5" stroke="currentColor" stroke-width="1.45"/>' +
+  '<path d="M10.8 10.8l2.7 2.7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>' +
+  "</svg>";
+
+const PUSH_ARTIFACT_SVG =
+  '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">' +
+  '<path d="M8 10.75V2.75M4.75 6L8 2.75 11.25 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>' +
+  '<path d="M2.75 10.25v2a1 1 0 0 0 1 1h8.5a1 1 0 0 0 1-1v-2" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/>' +
+  "</svg>";
+
+let hostArtifactRpcSeq = 0;
+
+/**
+ * Call CodexHost's same-origin Web Artifacts RPC (`POST api/codexhost/artifacts/*`)
+ * so board tasks & deliverables can push/update directly into the native Artifacts library.
+ */
+async function callHostArtifactsRpc(method, args, signal = null) {
+  const origin =
+    typeof globalThis.location?.origin === "string" ? globalThis.location.origin : "";
+  if (typeof globalThis.fetch !== "function" || !/^https?:/iu.test(origin)) {
+    const err = new Error("HOST_ARTIFACTS_RPC_UNAVAILABLE");
+    err.code = "HOST_ARTIFACTS_RPC_UNAVAILABLE";
+    throw err;
+  }
+  const timeoutSignal =
+    typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+      ? AbortSignal.timeout(15_000)
+      : null;
+  const combinedSignal =
+    signal && timeoutSignal && typeof AbortSignal.any === "function"
+      ? AbortSignal.any([signal, timeoutSignal])
+      : signal || timeoutSignal || undefined;
+  let response;
+  try {
+    response = await globalThis.fetch(`api/${method}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        type: "client-request",
+        rpcId: `gtb-art-${++hostArtifactRpcSeq}`,
+        method,
+        payload: { args },
+      }),
+      signal: combinedSignal,
+    });
+  } catch (error) {
+    const err = new Error(error instanceof Error ? error.message : String(error));
+    err.code = "HOST_ARTIFACTS_RPC_UNAVAILABLE";
+    throw err;
+  }
+  if (!response.ok) {
+    const err = new Error(`HTTP ${response.status}`);
+    err.code = response.status === 404 || response.status === 405 ? "HOST_ARTIFACTS_RPC_UNAVAILABLE" : "HTTP_ERROR";
+    throw err;
+  }
+  const data = await response.json();
+  if (!data?.result?.ok) {
+    const rpcErr = data?.result?.error ?? {};
+    const code = typeof rpcErr.code === "string" ? rpcErr.code : "RPC_ERROR";
+    const message = typeof rpcErr.message === "string" ? rpcErr.message : code;
+    const err = new Error(message);
+    err.code =
+      /unknown method|not found|method_not_found/iu.test(`${code} ${message}`) &&
+      !code.startsWith("ARTIFACT_")
+        ? "HOST_ARTIFACTS_RPC_UNAVAILABLE"
+        : code;
+    throw err;
+  }
+  return data.result.value;
+}
+
 function isHttpUrl(rawPath) {
   return /^https?:\/\//iu.test(String(rawPath ?? "").trim());
 }
@@ -344,6 +417,7 @@ export function mountTaskBoardView({
     detailMode: "edit",
     detailDirty: false,
     artifactPreview: null,
+    pushingHostArtifactKey: null,
     controlsExpanded: false,
     showMoreMenu: false,
     pendingExternalVersion: null,
@@ -955,8 +1029,8 @@ export function mountTaskBoardView({
   function renderCollabModeBar() {
     const isOn = state.autoDispatchOnIdle === true;
     const bgOn = state.backgroundDelegation === true;
+    const isManual = !isOn && !bgOn;
     const failoverOn = state.autoFailoverOnUnavailable === true;
-    const titleAttr = isOn ? t("hud.autoCollabTitleOn") : t("hud.autoCollabTitleOff");
     const offlineHint =
       isOn && state.mode === "group" && !state.bridge.available
         ? `<span class="gtb-collab-hint">${escapeHtml(t("hud.autoCollabBridgeOffline"))}</span>`
@@ -973,7 +1047,7 @@ export function mountTaskBoardView({
       isOn || bgOn
         ? `<button
             type="button"
-            class="gtb-collab-toggle${failoverOn ? " is-on" : ""}"
+            class="gtb-collab-toggle is-sub${failoverOn ? " is-on" : ""}"
             data-gtb-toggle-auto-failover
             role="switch"
             aria-checked="${failoverOn ? "true" : "false"}"
@@ -990,44 +1064,41 @@ export function mountTaskBoardView({
           </button>`
         : "";
     return `
-      <div class="gtb-collab-bar${isOn ? " is-on" : ""}">
-        <button
-          type="button"
-          class="gtb-collab-toggle${isOn ? " is-on" : ""}"
-          data-gtb-toggle-auto-dispatch
-          role="switch"
-          aria-checked="${isOn ? "true" : "false"}"
-          title="${escapeHtml(titleAttr)}"
-        >
-          <span class="gtb-collab-toggle-left">
-            <span class="gtb-collab-dot"></span>
-            <span class="gtb-collab-name">${escapeHtml(t("hud.autoCollabLabel"))}</span>
-            <span class="gtb-collab-state">${escapeHtml(isOn ? t("hud.autoCollabStateOn") : t("hud.autoCollabStateOff"))}</span>
-          </span>
-          <span class="gtb-collab-toggle-right">
-            <span class="gtb-collab-action">${escapeHtml(isOn ? t("hud.autoCollabActionDisable") : t("hud.autoCollabActionEnable"))}</span>
-            <span class="gtb-switch-track" aria-hidden="true"><span class="gtb-switch-thumb"></span></span>
-          </span>
-        </button>
-        ${offlineHint}
-        <button
-          type="button"
-          class="gtb-collab-toggle${bgOn ? " is-on" : ""}"
-          data-gtb-toggle-background
-          role="switch"
-          aria-checked="${bgOn ? "true" : "false"}"
-          title="${escapeHtml(t("bg.toggleTitle"))}"
-        >
-          <span class="gtb-collab-toggle-left">
-            <span class="gtb-collab-dot"></span>
-            <span class="gtb-collab-name">${escapeHtml(t("bg.label"))}</span>
-          </span>
-          <span class="gtb-collab-toggle-right">
-            <span class="gtb-collab-action">${escapeHtml(t(bgOn ? "hud.autoCollabActionDisable" : "hud.autoCollabActionEnable"))}</span>
-            <span class="gtb-switch-track" aria-hidden="true"><span class="gtb-switch-thumb"></span></span>
-          </span>
-        </button>
+      <div class="gtb-collab-bar${isOn || bgOn ? " is-on" : ""}">
+        <div class="gtb-mode-seg" role="group" aria-label="${escapeHtml(t("collab.modeLabel"))}">
+          <button
+            type="button"
+            class="gtb-mode-seg-btn${isManual ? " is-active is-manual" : ""}"
+            data-gtb-set-collab-manual
+            aria-pressed="${isManual ? "true" : "false"}"
+            title="${escapeHtml(t("collab.modeManualTitle"))}"
+          >
+            <span class="gtb-mode-dot"></span>
+            <span>${escapeHtml(t("collab.modeManual"))}</span>
+          </button>
+          <button
+            type="button"
+            class="gtb-mode-seg-btn${isOn ? " is-active is-auto" : ""}"
+            data-gtb-toggle-auto-dispatch
+            aria-pressed="${isOn ? "true" : "false"}"
+            title="${escapeHtml(t("collab.modeAutoDispatchTitle"))}"
+          >
+            <span class="gtb-mode-dot"></span>
+            <span>${escapeHtml(t("collab.modeAutoDispatch"))}</span>
+          </button>
+          <button
+            type="button"
+            class="gtb-mode-seg-btn${bgOn ? " is-active is-bg" : ""}"
+            data-gtb-toggle-background
+            aria-pressed="${bgOn ? "true" : "false"}"
+            title="${escapeHtml(t("collab.modeBackgroundTitle"))}"
+          >
+            <span class="gtb-mode-dot"></span>
+            <span>${escapeHtml(t("collab.modeBackground"))}</span>
+          </button>
+        </div>
         ${failoverToggleHtml}
+        ${offlineHint}
         ${bgOn ? `<span class="gtb-collab-hint">${escapeHtml(t("bg.accessHint"))}</span>` : ""}
         ${localCliPostHint}
       </div>
@@ -1123,6 +1194,10 @@ export function mountTaskBoardView({
         ? `<button type="button" class="gtb-hud-action" data-gtb-open-room="${escapeHtml(room.roomId)}">${escapeHtml(t("hud.openRoomInHost"))}</button>`
         : "";
 
+    const postNoticeBtn = state.bridge.available
+      ? `<button type="button" class="gtb-hud-action" data-gtb-post-notice title="${escapeHtml(t("header.postNotice"))}">${escapeHtml(t("header.postNoticeShort"))}</button>`
+      : "";
+
     const roleGroupCount = Array.isArray(state.roleGroups) ? state.roleGroups.length : 0;
     const unavailableCount = Object.values(state.memberAvailability ?? {}).filter((v) => v?.manualUnavailable).length;
     const roleGroupBtn = `<button type="button" class="gtb-hud-action${unavailableCount > 0 ? " is-warn" : ""}" data-gtb-open-role-groups title="${escapeHtml(t("roleGroup.manageTitle"))}">${escapeHtml(t("roleGroup.manageBtn"))}${roleGroupCount > 0 ? ` (${roleGroupCount})` : ""}</button>`;
@@ -1209,13 +1284,18 @@ export function mountTaskBoardView({
     return `
       <div class="gtb-hud">
         <div class="gtb-hud-row">
-          ${leaderPill}
-          ${lightweightPill}
-          ${relayPill}
-          ${queuedPill}
-          ${roleGroupBtn}
-          ${memBtn}
-          ${openRoomBtn}
+          <div class="gtb-hud-status">
+            ${leaderPill}
+            ${lightweightPill}
+            ${relayPill}
+            ${queuedPill}
+          </div>
+          <div class="gtb-hud-tools">
+            ${roleGroupBtn}
+            ${memBtn}
+            ${postNoticeBtn}
+            ${openRoomBtn}
+          </div>
         </div>
         ${rosterHtml}
       </div>
@@ -1903,6 +1983,30 @@ export function mountTaskBoardView({
             ? `<a class="gtb-btn-ghost gtb-accent-text gtb-link-btn" href="${escapeHtml(data.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(t("artifact.openExternal"))}</a>`
             : "";
 
+    const viewerPushKey = `artifact:${task.id}:${artifact.path}`;
+    const isViewerPushing = state.pushingHostArtifactKey === viewerPushKey;
+    const canPushInViewer =
+      !pv.overridePath &&
+      !pv.loading &&
+      !pv.error &&
+      data &&
+      data.previewType !== "missing";
+    const viewerPushBtn = canPushInViewer
+      ? `<button type="button" class="gtb-btn-subtle gtb-btn-xs${artifact.hostArtifactId ? " is-pushed" : " is-accent"}" data-gtb-push-artifact="${escapeHtml(task.id)}|${pv.index}"${isViewerPushing ? " disabled" : ""}>${PUSH_ARTIFACT_SVG}<span>${escapeHtml(
+          isViewerPushing
+            ? t("hostArtifact.pushing")
+            : artifact.hostArtifactId
+              ? t("hostArtifact.updateBtn")
+              : t("hostArtifact.pushBtn"),
+        )}</span></button>`
+      : "";
+    const viewerHostBadge =
+      !pv.overridePath && artifact.hostArtifactId
+        ? `<span class="gtb-viewer-pill is-host-pushed" title="${escapeHtml(artifact.hostArtifactId)}">${escapeHtml(
+            t("hostArtifact.pushedBadge", { version: artifact.hostArtifactVersion ?? 1 }),
+          )}</span>`
+        : "";
+
     return `
       <div class="gtb-artifact-viewer" data-gtb-artifact-viewer>
         <div class="gtb-viewer-top">
@@ -1929,7 +2033,7 @@ export function mountTaskBoardView({
         <div class="gtb-viewer-meta">
           <div class="gtb-viewer-meta-head">
             <span class="gtb-viewer-filename" title="${escapeHtml(displayName)}">${escapeHtml(displayName)}</span>
-            <div class="gtb-viewer-badges">${extBadge}${sizeBadge}</div>
+            <div class="gtb-viewer-badges">${viewerHostBadge}${extBadge}${sizeBadge}</div>
           </div>
           <div class="gtb-viewer-task-ref">
             <span class="gtb-short-id">#${task.shortId}</span>
@@ -1943,6 +2047,7 @@ export function mountTaskBoardView({
                   ? `<button type="button" class="gtb-btn-ghost" data-gtb-viewer-up>↑ ${escapeHtml(t("artifact.dirUp"))}</button>`
                   : ""
               }
+              ${viewerPushBtn}
               ${modeControls}
               <button type="button" class="gtb-btn-ghost" data-gtb-copy-path="${escapeHtml(displayPath)}">${escapeHtml(t("artifact.copyPath"))}</button>
             </div>
@@ -1995,6 +2100,10 @@ export function mountTaskBoardView({
         </div>`
       : "";
 
+    const summaryPushKey = `summary:${task.id}`;
+    const isSummaryPushing = state.pushingHostArtifactKey === summaryPushKey;
+    const summaryHostMeta = task.hostSummaryArtifact ?? null;
+
     const artifactsHtml =
       task.artifacts.length === 0
         ? `<div class="gtb-muted">${escapeHtml(t("detail.artifactsEmpty"))}</div>`
@@ -2002,6 +2111,8 @@ export function mountTaskBoardView({
             .map((a, idx) => {
               const titleText = getArtifactDisplayName(a);
               const isUrl = isHttpUrl(a.path);
+              const pushKey = `artifact:${task.id}:${a.path}`;
+              const isPushing = state.pushingHostArtifactKey === pushKey;
               return `<li class="gtb-artifact-item">
                 <button type="button" class="gtb-artifact-main" data-gtb-preview-artifact="${escapeHtml(task.id)}|${idx}" data-gtb-preview-from="detail" title="${escapeHtml(a.path)}">
                   <span class="gtb-artifact-icon">${getArtifactIconSvg(a)}</span>
@@ -2009,12 +2120,26 @@ export function mountTaskBoardView({
                     <span class="gtb-artifact-title-row">
                       <span class="gtb-artifact-name">${escapeHtml(titleText)}</span>
                       <span class="gtb-kind-pill gtb-kind-${escapeHtml(a.kind)}">${escapeHtml(t(`kind.${a.kind}`))}</span>
+                      ${
+                        a.hostArtifactId
+                          ? `<span class="gtb-host-pushed-badge" title="${escapeHtml(a.hostArtifactId)}">${escapeHtml(
+                              t("hostArtifact.pushedBadge", { version: a.hostArtifactVersion ?? 1 }),
+                            )}</span>`
+                          : ""
+                      }
                     </span>
                     <span class="gtb-artifact-subpath">${escapeHtml(a.path)}</span>
                   </span>
                 </button>
                 <div class="gtb-artifact-item-actions">
                   <button type="button" class="gtb-btn-ghost gtb-accent-text" data-gtb-preview-artifact="${escapeHtml(task.id)}|${idx}" data-gtb-preview-from="detail">${escapeHtml(isUrl ? t("detail.artifactOpenUrl") : t("detail.artifactView"))}</button>
+                  <button type="button" class="gtb-btn-subtle gtb-btn-xs${a.hostArtifactId ? " is-pushed" : ""}" data-gtb-push-artifact="${escapeHtml(task.id)}|${idx}"${isPushing ? " disabled" : ""}>${PUSH_ARTIFACT_SVG}<span>${escapeHtml(
+                    isPushing
+                      ? t("hostArtifact.pushing")
+                      : a.hostArtifactId
+                        ? t("hostArtifact.updateBtn")
+                        : t("hostArtifact.pushBtn"),
+                  )}</span></button>
                   <button type="button" class="gtb-btn-ghost" data-gtb-copy-path="${escapeHtml(a.path)}" title="${escapeHtml(t("detail.artifactCopy"))}">${escapeHtml(t("detail.artifactCopyShort"))}</button>
                   <button type="button" class="gtb-btn-ghost gtb-danger-text" data-gtb-remove-artifact="${escapeHtml(a.path)}">${escapeHtml(t("detail.artifactRemove"))}</button>
                 </div>
@@ -2030,6 +2155,13 @@ export function mountTaskBoardView({
           }${escapeHtml(isDoneTask ? t("detail.artifactsDoneHint") : t("detail.artifactsLabel"))}${
             task.artifacts.length > 0 ? `<span class="gtb-section-count">${task.artifacts.length}</span>` : ""
           }</span>
+          <button type="button" class="gtb-btn-subtle gtb-btn-xs${summaryHostMeta ? " is-pushed" : " is-accent"}" data-gtb-push-summary="${escapeHtml(task.id)}" title="${escapeHtml(t("hostArtifact.pushSummaryTitle"))}"${isSummaryPushing ? " disabled" : ""}>${PUSH_ARTIFACT_SVG}<span>${escapeHtml(
+            isSummaryPushing
+              ? t("hostArtifact.pushing")
+              : summaryHostMeta
+                ? t("hostArtifact.updateSummaryBtn", { version: summaryHostMeta.version })
+                : t("hostArtifact.pushSummaryBtn"),
+          )}</span></button>
         </div>
         ${artifactsHtml}
         <form class="gtb-artifact-add-row" data-gtb-artifact-form>
@@ -2738,13 +2870,15 @@ export function mountTaskBoardView({
           <form class="gtb-create-box" data-gtb-create-form>
             <div class="gtb-create-row">
               <input type="text" class="gtb-input" data-gtb-quick-title value="${escapeHtml(state.createDraft.title)}" placeholder="${escapeHtml(quickPlaceholder)}" maxlength="200"${state.loading ? " disabled" : ""} />
-              ${
-                state.mode === "group" && state.room
-                  ? `<button type="button" class="gtb-btn-ghost" data-gtb-quick-from-msg title="${escapeHtml(t("new.pickMessage"))}"${state.loading ? " disabled" : ""}>${escapeHtml(t("header.fromMessages"))}</button>`
-                  : ""
-              }
-              <button type="button" class="gtb-btn-ghost" data-gtb-toggle-create-opts${state.loading ? " disabled" : ""}>${escapeHtml(t("new.more"))}</button>
-              <button type="submit" class="gtb-btn-primary"${state.loading ? " disabled" : ""}>${escapeHtml(t("new.add"))}</button>
+              <div class="gtb-create-row-actions">
+                ${
+                  state.mode === "group" && state.room
+                    ? `<button type="button" class="gtb-btn-subtle${state.showRecentMessages ? " is-active" : ""}" data-gtb-quick-from-msg title="${escapeHtml(t("new.pickMessage"))}"${state.loading ? " disabled" : ""}>${escapeHtml(t("header.fromMessages"))}</button>`
+                    : ""
+                }
+                <button type="button" class="gtb-btn-subtle${state.showCreateOptions ? " is-active" : ""}" data-gtb-toggle-create-opts${state.loading ? " disabled" : ""}>${escapeHtml(t("new.more"))}</button>
+                <button type="submit" class="gtb-btn-primary"${state.loading ? " disabled" : ""}>${escapeHtml(t("new.add"))}</button>
+              </div>
             </div>
             ${
               state.showCreateOptions
@@ -2813,11 +2947,22 @@ export function mountTaskBoardView({
           </form>
 
           <div class="gtb-task-search" role="search">
-            <input type="search" class="gtb-input" data-gtb-search maxlength="${MAX_QUERY_LENGTH}" value="${escapeHtml(state.query)}" placeholder="${escapeHtml(t("search.placeholder"))}" aria-label="${escapeHtml(t("search.label"))}" autocomplete="off"${state.loading ? " disabled" : ""} />
-            <span class="gtb-muted" role="status" data-gtb-match-count></span>
+            <div class="gtb-search-field">
+              ${SEARCH_ICON_SVG}
+              <input type="search" class="gtb-input gtb-search-input" data-gtb-search maxlength="${MAX_QUERY_LENGTH}" value="${escapeHtml(state.query)}" placeholder="${escapeHtml(t("search.placeholder"))}" aria-label="${escapeHtml(t("search.label"))}" autocomplete="off"${state.loading ? " disabled" : ""} />
+              <span class="gtb-search-count" role="status" data-gtb-match-count></span>
+            </div>
+            ${
+              !state.loading && !selectedTask && !state.artifactPreview && doneTotal > 0
+                ? `<button type="button" class="gtb-btn-subtle gtb-clear-done-btn" data-gtb-clear-done hidden title="${escapeHtml(t("summary.clearHint"))}"></button>`
+                : ""
+            }
           </div>
         </div>
-        <div class="gtb-filters">${filtersHtml}</div>
+        <div class="gtb-filters">
+          <div class="gtb-filters-tabs">${filtersHtml}</div>
+          <span class="gtb-filters-version">v${state.board?.boardVersion ?? 0}</span>
+        </div>
 
         <div class="gtb-list">
           ${state.filter === "done" ? `<div class="gtb-done-banner" data-gtb-done-summary hidden>
@@ -2839,7 +2984,6 @@ export function mountTaskBoardView({
         </div>
       `;
 
-    const showHeaderSubActions = showReturnToBound || canPostNotice;
     const toggleControlsLabel = t(
       controlsExpanded ? "header.collapseControls" : "header.expandControls",
     );
@@ -2897,18 +3041,9 @@ export function mountTaskBoardView({
 
         <div class="gtb-collapsible-section gtb-controls-top" data-gtb-controls-top${controlsExpanded ? "" : " hidden"}>
           ${
-            showHeaderSubActions
-              ? `<div class="gtb-header-actions">
-                  ${
-                    showReturnToBound
-                      ? `<button type="button" class="gtb-btn-ghost gtb-accent-text" data-gtb-return-bound>↩ ${escapeHtml(t("header.backToBoundRoom"))}</button>`
-                      : ""
-                  }
-                  ${
-                    canPostNotice
-                      ? `<button type="button" class="gtb-btn-ghost gtb-accent-text" data-gtb-post-notice>${escapeHtml(t("header.postNotice"))}</button>`
-                      : ""
-                  }
+            showReturnToBound
+              ? `<div class="gtb-return-bar">
+                  <button type="button" class="gtb-btn-subtle is-accent gtb-btn-xs" data-gtb-return-bound>↩ ${escapeHtml(t("header.backToBoundRoom"))}</button>
                 </div>`
               : ""
           }
@@ -2916,25 +3051,6 @@ export function mountTaskBoardView({
           ${renderCollabModeBar()}
 
           ${renderGroupHud()}
-
-          <div class="gtb-summary-bar">
-            <div class="gtb-summary-left">
-              <span class="gtb-summary-counts">${escapeHtml(t("summary.counts", state.counts))}</span>
-              <span class="gtb-summary-version">v${state.board?.boardVersion ?? 0}</span>
-            </div>
-            <div class="gtb-summary-right">
-              ${
-                state.counts.needsHuman > 0
-                  ? `<button type="button" class="gtb-needs-summary-btn" data-gtb-filter="needsHuman"><span class="gtb-status-dot is-warn"></span>${escapeHtml(t("summary.needsHuman", { count: state.counts.needsHuman }))}</button>`
-                  : ""
-              }
-              ${
-                !state.loading && !selectedTask && !state.artifactPreview && doneTotal > 0
-                  ? `<button type="button" class="gtb-btn-ghost" data-gtb-clear-done hidden title="${escapeHtml(t("summary.clearHint"))}"></button>`
-                  : ""
-              }
-            </div>
-          </div>
         </div>
 
         ${
@@ -3051,6 +3167,143 @@ export function mountTaskBoardView({
       render();
     } catch (error) {
       handleDetailError(error, draft);
+    }
+  }
+
+  async function pushToHostArtifacts({ taskId, mode = "artifact", path = null, label = null }) {
+    if (!state.scopeId || !taskId || state.pushingHostArtifactKey) return;
+    const key = mode === "summary" ? `summary:${taskId}` : `artifact:${taskId}:${path ?? ""}`;
+    if (state.selectedTaskId === taskId) captureDetailDraftFromDom();
+    state.pushingHostArtifactKey = key;
+    render();
+    const copyCliOpts = (cmd) =>
+      cmd
+        ? {
+            actionLabel: t("hostArtifact.copyCliCmd"),
+            durationMs: 6500,
+            onAction: async () => {
+              const ok = await copyToClipboard(cmd);
+              showToast(ok ? t("header.copied") : t("header.copyFailed"));
+            },
+          }
+        : null;
+    let lastCliFallback = null;
+    try {
+      const prepared = await invoke("artifact.prepareHostPush", {
+        scopeId: state.scopeId,
+        taskId,
+        mode,
+        ...(path ? { path } : {}),
+        ...(label ? { label } : {}),
+        locale: state.locale,
+      });
+      if (disposed) return;
+      lastCliFallback = prepared?.cliFallbackCommand || null;
+      if (!prepared?.supported) {
+        const reason = prepared?.reason;
+        const msgKey =
+          reason === "missing"
+            ? "hostArtifact.missingToast"
+            : reason === "too_large"
+              ? "hostArtifact.tooLargeFallbackToast"
+              : reason === "directory"
+                ? "hostArtifact.dirFallbackToast"
+                : "hostArtifact.binaryFallbackToast";
+        showToast(t(msgKey), copyCliOpts(lastCliFallback));
+        return;
+      }
+
+      let pushedDetail = null;
+      let wasUpdated = false;
+      const existingId =
+        typeof prepared.existingArtifactId === "string" && prepared.existingArtifactId.trim()
+          ? prepared.existingArtifactId.trim()
+          : null;
+
+      if (existingId) {
+        try {
+          const existing = await callHostArtifactsRpc(
+            "codexhost/artifacts/get",
+            { artifactId: existingId },
+            signal,
+          );
+          if (existing?.artifact && !existing.artifact.deletedAt) {
+            pushedDetail = await callHostArtifactsRpc(
+              "codexhost/artifacts/updateUserEdit",
+              {
+                artifactId: existingId,
+                baseVersion: existing.artifact.headVersion,
+                content: prepared.content,
+                ...(prepared.note ? { note: prepared.note } : {}),
+              },
+              signal,
+            );
+            wasUpdated = true;
+          }
+        } catch (err) {
+          if (err?.code === "HOST_ARTIFACTS_RPC_UNAVAILABLE") throw err;
+          // Deleted or missing in host library -> fall through to create a fresh copy.
+        }
+      }
+
+      if (!pushedDetail) {
+        pushedDetail = await callHostArtifactsRpc(
+          "codexhost/artifacts/createUser",
+          {
+            kind: prepared.kind,
+            title: prepared.title,
+            entryPath: prepared.entryPath,
+            content: prepared.content,
+            projectPath: prepared.projectPath ?? null,
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          signal,
+        );
+      }
+
+      const nextArtifactId = pushedDetail?.artifact?.id ?? existingId;
+      const nextVersion =
+        pushedDetail?.artifact?.headVersion ?? pushedDetail?.version?.version ?? 1;
+      if (!nextArtifactId) {
+        throw new Error("Host Artifacts RPC returned no artifact ID");
+      }
+
+      const recorded = await invoke("artifact.recordHostPush", {
+        scopeId: state.scopeId,
+        taskId,
+        mode,
+        ...(path ? { path } : {}),
+        artifactId: nextArtifactId,
+        version: nextVersion,
+        actor: "human",
+      });
+      if (disposed) return;
+      if (recorded?.board) {
+        applyMutationResponse(recorded);
+        if (state.detailDraft && state.detailDraft.taskId === taskId && recorded.task) {
+          state.detailDraft.revision = recorded.task.revision;
+        }
+      }
+      const toastKey = wasUpdated
+        ? "hostArtifact.updatedToast"
+        : prepared.wrapped
+          ? "hostArtifact.wrappedToast"
+          : "hostArtifact.createdToast";
+      showToast(t(toastKey, { version: nextVersion }));
+    } catch (error) {
+      if (disposed) return;
+      if (error?.code === "HOST_ARTIFACTS_RPC_UNAVAILABLE") {
+        showToast(t("hostArtifact.rpcUnsupportedToast"), copyCliOpts(lastCliFallback));
+      } else {
+        state.error = t("hostArtifact.pushError", {
+          message: error instanceof Error ? error.message : String(error),
+        });
+      }
+    } finally {
+      if (!disposed) {
+        state.pushingHostArtifactKey = null;
+        render();
+      }
     }
   }
 
@@ -3612,6 +3865,32 @@ export function mountTaskBoardView({
         void submitHandoff(mode);
       });
     }
+
+    root.querySelector("[data-gtb-set-collab-manual]")?.addEventListener("click", async () => {
+      if (!state.autoDispatchOnIdle && !state.backgroundDelegation) return;
+      try {
+        const res = await invoke("settings.apply", {
+          autoDispatchOnIdle: false,
+          backgroundDelegation: false,
+        });
+        const wasAuto = state.autoDispatchOnIdle;
+        state.autoDispatchOnIdle = res?.settings?.autoDispatchOnIdle === true;
+        state.backgroundDelegation = res?.settings?.backgroundDelegation === true;
+        if (res?.dispatcher) state.dispatcher = res.dispatcher;
+        state.createDraft.notifyGroup = false;
+        if (state.filter === "queued") state.filter = "all";
+        render();
+        showToast(t("collab.modeManualToast"));
+        if (wasAuto !== state.autoDispatchOnIdle && typeof onAutoCollabChange === "function") {
+          onAutoCollabChange(state.autoDispatchOnIdle);
+        }
+      } catch (error) {
+        state.error = t("error.action", {
+          message: error instanceof Error ? error.message : String(error),
+        });
+        render();
+      }
+    });
 
     root.querySelector("[data-gtb-toggle-background]")?.addEventListener("click", async () => {
       const nextVal = !state.backgroundDelegation;
@@ -4636,6 +4915,33 @@ export function mountTaskBoardView({
         const p = btn.getAttribute("data-gtb-copy-path") ?? "";
         const ok = await copyToClipboard(p);
         showToast(ok ? t("header.copied") : t("header.copyFailed"));
+      });
+    }
+
+    for (const btn of root.querySelectorAll("[data-gtb-push-artifact]")) {
+      btn.addEventListener("click", () => {
+        const spec = btn.getAttribute("data-gtb-push-artifact") || "";
+        const sep = spec.lastIndexOf("|");
+        if (sep <= 0) return;
+        const taskId = spec.slice(0, sep);
+        const idx = Number.parseInt(spec.slice(sep + 1), 10) || 0;
+        const task = state.board.tasks.find((item) => item.id === taskId) ?? null;
+        const artifact = task?.artifacts?.[idx] ?? null;
+        if (!task || !artifact) return;
+        void pushToHostArtifacts({
+          taskId: task.id,
+          mode: "artifact",
+          path: artifact.path,
+          label: artifact.label ?? null,
+        });
+      });
+    }
+
+    for (const btn of root.querySelectorAll("[data-gtb-push-summary]")) {
+      btn.addEventListener("click", () => {
+        const taskId = btn.getAttribute("data-gtb-push-summary");
+        if (!taskId) return;
+        void pushToHostArtifacts({ taskId, mode: "summary" });
       });
     }
 

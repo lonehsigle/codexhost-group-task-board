@@ -30,9 +30,9 @@ async function callMcpTool(endpointUrl, name, args = {}) {
   return payload.result;
 }
 
-test("manifest.json v1.11.0 fits CodexHost v0.70.0 160-char extension summary budget", async () => {
+test("manifest.json v1.12.0 fits CodexHost v0.70+ 160-char extension summary budget", async () => {
   const manifest = JSON.parse(await readFile(path.join(rootDir, "manifest.json"), "utf8"));
-  assert.equal(manifest.version, "1.11.0");
+  assert.equal(manifest.version, "1.12.0");
   assert.equal("permissions" in manifest, false);
   assert.ok(manifest.description["zh-CN"].length <= 160, `zh-CN description too long: ${manifest.description["zh-CN"].length}`);
 });

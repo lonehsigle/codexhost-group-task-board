@@ -80,6 +80,39 @@ export function inferArtifactKind(rawPath) {
   return "file";
 }
 
+function attachArtifactHostMeta(target, source) {
+  if (!source || typeof source !== "object") return target;
+  if (typeof source.hostArtifactId === "string" && source.hostArtifactId.trim()) {
+    target.hostArtifactId = source.hostArtifactId.trim().slice(0, 80);
+  }
+  if (Number.isInteger(source.hostArtifactVersion) && source.hostArtifactVersion > 0) {
+    target.hostArtifactVersion = source.hostArtifactVersion;
+  }
+  if (typeof source.hostArtifactPushedAt === "string" && source.hostArtifactPushedAt.trim()) {
+    target.hostArtifactPushedAt = source.hostArtifactPushedAt.trim().slice(0, 64);
+  }
+  return target;
+}
+
+function sanitizeHostSummaryArtifact(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const artifactId =
+    typeof raw.artifactId === "string" && raw.artifactId.trim()
+      ? raw.artifactId.trim().slice(0, 80)
+      : "";
+  const version =
+    Number.isInteger(raw.version) && raw.version > 0 ? raw.version : null;
+  if (!artifactId || !version) return null;
+  return {
+    artifactId,
+    version,
+    pushedAt:
+      typeof raw.pushedAt === "string" && raw.pushedAt.trim()
+        ? raw.pushedAt.trim().slice(0, 64)
+        : new Date().toISOString(),
+  };
+}
+
 function normalizeArtifactInput(entry) {
   if (typeof entry === "string") {
     const trimmed = entry.trim();
@@ -116,7 +149,7 @@ function normalizeArtifactInput(entry) {
     entry.kind === "file"
       ? entry.kind
       : inferArtifactKind(artifactPath);
-  return { path: artifactPath, label, kind };
+  return attachArtifactHostMeta({ path: artifactPath, label, kind }, entry);
 }
 
 export function normalizeArtifactsList(list) {
@@ -456,6 +489,9 @@ function sanitizeStoredTask(raw) {
         ? raw.detail.trim().slice(0, MAX_DETAIL_LENGTH)
         : null,
     artifacts: normalizeArtifactsList(raw.artifacts),
+    ...(sanitizeHostSummaryArtifact(raw.hostSummaryArtifact)
+      ? { hostSummaryArtifact: sanitizeHostSummaryArtifact(raw.hostSummaryArtifact) }
+      : {}),
     sourceMessageSeq:
       Number.isInteger(raw.sourceMessageSeq) && raw.sourceMessageSeq > 0
         ? raw.sourceMessageSeq
@@ -1308,7 +1344,16 @@ export class TaskBoardStore {
       }
 
       if (Array.isArray(patch.artifacts)) {
-        next.artifacts = normalizeArtifactsList(patch.artifacts);
+        const prevHostByPath = new Map(
+          next.artifacts
+            .filter((item) => item.hostArtifactId)
+            .map((item) => [item.path, item]),
+        );
+        next.artifacts = normalizeArtifactsList(patch.artifacts).map((item) => {
+          if (item.hostArtifactId) return item;
+          const prev = prevHostByPath.get(item.path);
+          return prev ? attachArtifactHostMeta({ ...item }, prev) : item;
+        });
         changed = true;
       } else {
         if (Array.isArray(patch.removeArtifactPaths) && patch.removeArtifactPaths.length > 0) {
@@ -1325,6 +1370,53 @@ export class TaskBoardStore {
           const merged = normalizeArtifactsList([...next.artifacts, ...patch.addArtifacts]);
           if (merged.length !== next.artifacts.length) {
             next.artifacts = merged;
+            changed = true;
+          }
+        }
+      }
+
+      if (patch.linkArtifactHost && typeof patch.linkArtifactHost === "object") {
+        const targetPath =
+          typeof patch.linkArtifactHost.path === "string"
+            ? patch.linkArtifactHost.path.trim()
+            : "";
+        const artifactId =
+          typeof patch.linkArtifactHost.artifactId === "string"
+            ? patch.linkArtifactHost.artifactId.trim().slice(0, 80)
+            : "";
+        const version =
+          Number.isInteger(patch.linkArtifactHost.version) && patch.linkArtifactHost.version > 0
+            ? patch.linkArtifactHost.version
+            : null;
+        if (targetPath && artifactId && version) {
+          const pushedAt =
+            typeof patch.linkArtifactHost.pushedAt === "string" &&
+            patch.linkArtifactHost.pushedAt.trim()
+              ? patch.linkArtifactHost.pushedAt.trim().slice(0, 64)
+              : new Date().toISOString();
+          const aIdx = next.artifacts.findIndex((item) => item.path === targetPath);
+          if (aIdx !== -1) {
+            next.artifacts[aIdx] = {
+              ...next.artifacts[aIdx],
+              hostArtifactId: artifactId,
+              hostArtifactVersion: version,
+              hostArtifactPushedAt: pushedAt,
+            };
+            changed = true;
+          }
+        }
+      }
+
+      if (patch.hostSummaryArtifact !== undefined) {
+        if (patch.hostSummaryArtifact === null) {
+          if (next.hostSummaryArtifact) {
+            delete next.hostSummaryArtifact;
+            changed = true;
+          }
+        } else {
+          const sanitizedSummary = sanitizeHostSummaryArtifact(patch.hostSummaryArtifact);
+          if (sanitizedSummary) {
+            next.hostSummaryArtifact = sanitizedSummary;
             changed = true;
           }
         }

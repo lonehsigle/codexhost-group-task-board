@@ -1,6 +1,10 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { previewArtifact } from "./artifacts.mjs";
+import {
+  buildTaskSummaryArtifact,
+  prepareHostArtifactPush,
+  previewArtifact,
+} from "./artifacts.mjs";
 import {
   buildDispatchChatMessage,
   GroupTaskDispatcher,
@@ -1702,6 +1706,123 @@ export async function activate(ctx) {
       fallbackCwds,
     });
     return toJsonSafe(preview);
+  });
+
+  /**
+   * Prepare a task artifact or whole-task summary payload for CodexHost's native
+   * Artifacts library (`codexhost/artifacts/createUser` / `updateUserEdit`).
+   */
+  registerHandler("artifact.prepareHostPush", async (rawParams) => {
+    const params = rawParams && typeof rawParams === "object" ? rawParams : {};
+    const scopeId = typeof params.scopeId === "string" ? params.scopeId.trim() : "";
+    const taskId = typeof params.taskId === "string" ? params.taskId.trim() : "";
+    const mode = params.mode === "summary" ? "summary" : "artifact";
+    const locale = typeof params.locale === "string" && params.locale.trim() ? params.locale.trim() : lastUiLocale;
+
+    const room = scopeId ? await getGroupRoom(hostDataDir, scopeId).catch(() => null) : null;
+    const found = scopeId && taskId ? await store.getTask(scopeId, taskId).catch(() => null) : null;
+    const task = found?.task ?? null;
+
+    if (mode === "summary") {
+      if (!task) throw new Error("Task not found");
+      const prepared = buildTaskSummaryArtifact({
+        task,
+        room,
+        defaultCwd: room?.defaultCwd ?? null,
+        locale,
+      });
+      return toJsonSafe({
+        ...prepared,
+        existingArtifactId: task.hostSummaryArtifact?.artifactId ?? null,
+        existingVersion: task.hostSummaryArtifact?.version ?? null,
+        taskRevision: task.revision,
+      });
+    }
+
+    const rawPath = typeof params.path === "string" ? params.path.trim() : "";
+    if (!rawPath) throw new Error("path is required");
+
+    let defaultCwd = room?.defaultCwd ?? null;
+    const fallbackCwds = [];
+    if (room && task?.assigneeMemberId) {
+      const assigneeMember = room.members.find(
+        (m) => m.memberId === task.assigneeMemberId && m.status !== "removed" && !m.isRemote,
+      );
+      if (assigneeMember?.cwd) fallbackCwds.push(assigneeMember.cwd);
+    }
+    for (const candidate of extractRoomCandidateCwds(room)) {
+      if (candidate !== defaultCwd && !fallbackCwds.includes(candidate)) {
+        fallbackCwds.push(candidate);
+      }
+    }
+
+    const matchedArtifact =
+      task && Array.isArray(task.artifacts)
+        ? task.artifacts.find((item) => item.path === rawPath) ?? null
+        : null;
+    const prepared = await prepareHostArtifactPush({
+      rawPath,
+      label:
+        typeof params.label === "string" && params.label.trim()
+          ? params.label.trim()
+          : matchedArtifact?.label ?? null,
+      task,
+      room,
+      defaultCwd,
+      fallbackCwds,
+      locale,
+    });
+    return toJsonSafe({
+      ...prepared,
+      existingArtifactId: matchedArtifact?.hostArtifactId ?? null,
+      existingVersion: matchedArtifact?.hostArtifactVersion ?? null,
+      taskRevision: task?.revision ?? null,
+    });
+  });
+
+  /** Persist a CodexHost Artifact ID & version mapping back onto the task or artifact entry. */
+  registerHandler("artifact.recordHostPush", async (rawParams) => {
+    const params = rawParams && typeof rawParams === "object" ? rawParams : {};
+    const scopeId = typeof params.scopeId === "string" ? params.scopeId.trim() : "";
+    const taskId = typeof params.taskId === "string" ? params.taskId.trim() : "";
+    const artifactId = typeof params.artifactId === "string" ? params.artifactId.trim() : "";
+    const version = Number.parseInt(String(params.version ?? ""), 10);
+    if (!scopeId || !taskId) throw new Error("scopeId and taskId are required");
+    if (!artifactId) throw new Error("artifactId is required");
+    if (!Number.isInteger(version) || version <= 0) throw new Error("version must be a positive integer");
+
+    const mode = params.mode === "summary" ? "summary" : "artifact";
+    const pushedAt = new Date().toISOString();
+    const actor = typeof params.actor === "string" && params.actor.trim() ? params.actor.trim() : "human";
+    let patch;
+    if (mode === "summary") {
+      patch = {
+        hostSummaryArtifact: { artifactId, version, pushedAt },
+        actor,
+      };
+    } else {
+      const targetPath = typeof params.path === "string" ? params.path.trim() : "";
+      if (!targetPath) throw new Error("path is required for artifact mode");
+      patch = {
+        linkArtifactHost: { path: targetPath, artifactId, version, pushedAt },
+        actor,
+      };
+    }
+
+    const room = await bridge.enrichRoom(await getGroupRoom(hostDataDir, scopeId));
+    const { board, task, changed } = await store.updateTask(scopeId, taskId, patch);
+    const sourceMessages = await loadSourceMessagesMap(room, board.tasks);
+    const collab = buildBoardCollaborationMeta(room, board);
+    return toJsonSafe({
+      scopeId,
+      board,
+      task,
+      changed,
+      ...collab,
+      counts: summarizeBoardCounts(board.tasks),
+      brief: formatBoardMarkdownBrief(board, room),
+      sourceMessages,
+    });
   });
 
   /**

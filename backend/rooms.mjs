@@ -4,6 +4,74 @@ import path from "node:path";
 const MESSAGE_TAIL_WINDOW_BYTES = 512 * 1024;
 const MESSAGE_QUERY_CACHE_MAX = 32;
 const messageQueryCache = new Map();
+const ROLES_SUMMARY_RELATIVE_PATH = path.join("cache", "roles-summary.md");
+const ROLES_SUMMARY_MAX_BYTES = 256 * 1024;
+const ROLES_SUMMARY_CACHE_TTL_MS = 3_000;
+const rolesSummaryCache = new Map();
+
+const ROLE_SUMMARY_LINE_RE =
+  /^-\s+\*\*([^*\n]+)\*\*\s+\(([a-z0-9][a-z0-9._-]{0,63})\)\s*\|\s*harness:\s*([^|\n]+)\|\s*status:\s*([^|\n]+)(?:\|\s*(.*))?$/iu;
+
+/**
+ * Parse CodexHost v0.71.0+ `<CODEXHOST_DATA_DIR>/cache/roles-summary.md` (PR #3661)
+ * into a slug -> `{ slug, name, harnessId, status, description }` lookup map.
+ */
+export function parseRolesSummaryMarkdown(rawText) {
+  const map = new Map();
+  if (typeof rawText !== "string" || !rawText.trim()) return map;
+  for (const line of rawText.split(/\r?\n/u)) {
+    const match = ROLE_SUMMARY_LINE_RE.exec(line.trim());
+    if (!match) continue;
+    const name = match[1].trim();
+    const slug = match[2].trim().toLowerCase();
+    const rawHarness = match[3].trim();
+    const status = match[4].trim();
+    const description = (match[5] || "").trim();
+    if (!slug || !name) continue;
+    map.set(slug, {
+      slug,
+      name,
+      harnessId: rawHarness && rawHarness !== "-" ? rawHarness : null,
+      status,
+      description,
+    });
+  }
+  return map;
+}
+
+/**
+ * Read-only, best-effort loader for CodexHost v0.71.0+ `cache/roles-summary.md`.
+ * Never throws and caches briefly by file mtime/size so frequent room polls stay cheap.
+ */
+export async function readRolesSummaryMap(hostDataDir) {
+  if (typeof hostDataDir !== "string" || !hostDataDir.trim()) return new Map();
+  const filePath = path.join(hostDataDir, ROLES_SUMMARY_RELATIVE_PATH);
+  const now = Date.now();
+  const cached = rolesSummaryCache.get(filePath);
+  if (cached && now - cached.checkedAt < ROLES_SUMMARY_CACHE_TTL_MS) {
+    return cached.map;
+  }
+  try {
+    const info = await stat(filePath);
+    if (!info.isFile() || info.size <= 0 || info.size > ROLES_SUMMARY_MAX_BYTES) {
+      const empty = new Map();
+      rolesSummaryCache.set(filePath, { checkedAt: now, mtimeMs: 0, size: 0, map: empty });
+      return empty;
+    }
+    if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+      cached.checkedAt = now;
+      return cached.map;
+    }
+    const text = await readFile(filePath, "utf8");
+    const map = parseRolesSummaryMarkdown(text);
+    rolesSummaryCache.set(filePath, { checkedAt: now, mtimeMs: info.mtimeMs, size: info.size, map });
+    return map;
+  } catch {
+    const empty = new Map();
+    rolesSummaryCache.set(filePath, { checkedAt: now, mtimeMs: 0, size: 0, map: empty });
+    return empty;
+  }
+}
 
 export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 export const GROUP_MEMORY_DEFAULT_MAX_BYTES = 4_096;
@@ -132,7 +200,7 @@ export function formatMemberTag(member) {
   return formatMemberLabel(member);
 }
 
-function normalizeMember(raw, roomLastSeq, leaderMemberId) {
+function normalizeMember(raw, roomLastSeq, leaderMemberId, rolesSummaryMap = null) {
   if (!raw || typeof raw !== "object") return null;
   const memberId = typeof raw.memberId === "string" ? raw.memberId.trim() : "";
   const rawHandle = typeof raw.handle === "string" ? raw.handle.trim() : "";
@@ -151,7 +219,7 @@ function normalizeMember(raw, roomLastSeq, leaderMemberId) {
       if (formerThreadIds.length >= MAX_FORMER_THREAD_IDS) break;
     }
   }
-  const isRemote = Boolean(raw.hostId || raw.remote);
+  const isRemote = Boolean(raw.hostId || raw.remote || threadId.startsWith("peer:"));
   const displayName = rawDisplay || handle;
   const status =
     raw.status === "muted" || raw.status === "removed" ? raw.status : "active";
@@ -163,12 +231,13 @@ function normalizeMember(raw, roomLastSeq, leaderMemberId) {
       : typeof roleSnapshot?.slug === "string" && roleSnapshot.slug.trim()
         ? roleSnapshot.slug.trim()
         : null;
+  const summaryRole = roleSlug && rolesSummaryMap ? rolesSummaryMap.get(roleSlug.toLowerCase()) ?? null : null;
   const roleName =
     typeof roleSnapshot?.name === "string" && roleSnapshot.name.trim()
       ? roleSnapshot.name.trim()
       : typeof raw.roleName === "string" && raw.roleName.trim()
         ? raw.roleName.trim()
-        : null;
+        : summaryRole?.name ?? null;
   const accentColor =
     typeof roleSnapshot?.accentColor === "string" && ROLE_ACCENT_COLORS.has(roleSnapshot.accentColor)
       ? roleSnapshot.accentColor
@@ -238,7 +307,7 @@ function normalizeMember(raw, roomLastSeq, leaderMemberId) {
   };
 }
 
-function normalizeRoom(raw, expectedId) {
+function normalizeRoom(raw, expectedId, rolesSummaryMap = null) {
   if (!raw || typeof raw !== "object") return null;
   const roomId = typeof raw.roomId === "string" ? raw.roomId.trim() : "";
   if (!roomId || (expectedId && roomId !== expectedId)) return null;
@@ -251,7 +320,7 @@ function normalizeRoom(raw, expectedId) {
       : null;
   const members = Array.isArray(raw.members)
     ? raw.members
-        .map((item) => normalizeMember(item, lastSeq, leaderMemberId))
+        .map((item) => normalizeMember(item, lastSeq, leaderMemberId, rolesSummaryMap))
         .filter((item) => item !== null)
     : [];
   const activeLeader = leaderMemberId
@@ -378,6 +447,7 @@ async function findExistingGroupFile(hostDataDir, fileName) {
 /** Read-only discovery of local Group Chat rooms under `$CODEXHOST_DATA_DIR/mapping-store/groups/`. */
 export async function listGroupRooms(hostDataDir) {
   const dirs = resolveGroupsDirectories(hostDataDir);
+  const rolesSummaryMap = await readRolesSummaryMap(hostDataDir);
   const byId = new Map();
 
   for (const groupsDir of dirs) {
@@ -397,7 +467,7 @@ export async function listGroupRooms(hostDataDir) {
         if (byId.has(roomId)) return null;
         try {
           const text = await readFile(path.join(groupsDir, `${roomId}.json`), "utf8");
-          return normalizeRoom(JSON.parse(text), roomId);
+          return normalizeRoom(JSON.parse(text), roomId, rolesSummaryMap);
         } catch {
           return null;
         }
@@ -418,10 +488,13 @@ export async function listGroupRooms(hostDataDir) {
 export async function getGroupRoom(hostDataDir, roomId) {
   if (typeof roomId !== "string" || !UUID_RE.test(roomId.trim())) return null;
   const target = roomId.trim();
-  const found = await findExistingGroupFile(hostDataDir, `${target}.json`);
+  const [found, rolesSummaryMap] = await Promise.all([
+    findExistingGroupFile(hostDataDir, `${target}.json`),
+    readRolesSummaryMap(hostDataDir),
+  ]);
   if (!found) return null;
   try {
-    const room = normalizeRoom(JSON.parse(found.text), target);
+    const room = normalizeRoom(JSON.parse(found.text), target, rolesSummaryMap);
     if (!room || room.isRemote) return null;
     return room;
   } catch {

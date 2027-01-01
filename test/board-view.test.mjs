@@ -166,3 +166,82 @@ test("top controls and create/search panel are collapsed by default and toggle c
   assert.equal(get("quick-title").value, "待办草稿");
   assert.equal(get("search").value, "验收");
 });
+
+test("rebuilt 3-way collab segmented control switches between manual, auto-dispatch, and background cleanly", async (context) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "board-view-collab-"));
+  const store = new TaskBoardStore(directory);
+  await store.createTask("team", { title: "测试模式切换", status: "todo" });
+  const root = createRoot();
+  const previousDocument = globalThis.document;
+  globalThis.document = new EventTarget();
+  let settingsState = { autoDispatchOnIdle: false, backgroundDelegation: false };
+  let ready;
+  const loaded = new Promise((resolve) => { ready = resolve; });
+  const view = mountTaskBoardView({
+    root,
+    compact: true,
+    initialScopeId: "team",
+    getLocale: () => "zh-CN",
+    onTitleChange: () => ready(),
+    async invoke(method, params) {
+      if (method === "context.resolve") {
+        const board = await store.getBoard(params.scopeId);
+        return {
+          scopeId: params.scopeId,
+          mode: "group",
+          room: { roomId: params.scopeId, title: "AI助理群", members: [] },
+          board,
+          counts: summarizeBoardCounts(board.tasks),
+          ...settingsState,
+        };
+      }
+      if (method === "settings.apply") {
+        const bg =
+          params.backgroundDelegation !== undefined
+            ? params.backgroundDelegation === true
+            : params.autoDispatchOnIdle === true
+              ? false
+              : settingsState.backgroundDelegation;
+        const auto =
+          bg
+            ? false
+            : params.autoDispatchOnIdle !== undefined
+              ? params.autoDispatchOnIdle === true
+              : settingsState.autoDispatchOnIdle;
+        settingsState = { autoDispatchOnIdle: auto, backgroundDelegation: bg };
+        return { settings: settingsState };
+      }
+      throw new Error(`Unexpected call ${method}`);
+    },
+  });
+  context.after(async () => {
+    view.dispose();
+    globalThis.document = previousDocument;
+    await rm(directory, { recursive: true, force: true });
+  });
+  await loaded;
+
+  const get = (name) => root.querySelector(`[data-gtb-${name}]`);
+  // Initial: manual active
+  assert.equal(get("set-collab-manual").getAttribute("aria-pressed"), "true");
+  assert.equal(get("toggle-auto-dispatch").getAttribute("aria-pressed"), "false");
+  assert.equal(get("toggle-background").getAttribute("aria-pressed"), "false");
+
+  // Switch to Auto-Dispatch
+  await get("toggle-auto-dispatch").trigger("click");
+  assert.equal(get("set-collab-manual").getAttribute("aria-pressed"), "false");
+  assert.equal(get("toggle-auto-dispatch").getAttribute("aria-pressed"), "true");
+  assert.ok(get("toggle-auto-failover"));
+
+  // Switch to Background Delegation (mutually exclusive)
+  await get("toggle-background").trigger("click");
+  assert.equal(get("toggle-auto-dispatch").getAttribute("aria-pressed"), "false");
+  assert.equal(get("toggle-background").getAttribute("aria-pressed"), "true");
+  assert.ok(get("toggle-auto-failover"));
+
+  // Switch back to Manual via first segment
+  await get("set-collab-manual").trigger("click");
+  assert.equal(get("set-collab-manual").getAttribute("aria-pressed"), "true");
+  assert.equal(get("toggle-background").getAttribute("aria-pressed"), "false");
+  assert.equal(get("toggle-auto-failover"), null);
+});
