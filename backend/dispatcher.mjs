@@ -1,4 +1,10 @@
 import {
+  buildHandoffPacket,
+  evaluateMemberAvailability,
+  findFallbackCandidates,
+  MAX_AUTO_FAILOVER_PER_TASK,
+} from "./handoff.mjs";
+import {
   formatMemberLabel,
   formatMemberMentionLink,
   getGroupRoom,
@@ -21,19 +27,20 @@ const DEFAULT_MEMBER_COOLDOWN_MS = 15_000;
 const DEFAULT_FAILURE_BACKOFF_MS = 30_000;
 
 /**
- * List active, currently-idle members in a group room who can take over or accept new work.
+ * List active, currently-idle, available members in a group room who can take over or accept new work.
  */
-export function listIdleCandidates(room, excludeMemberId = null) {
+export function listIdleCandidates(room, excludeMemberId = null, board = null) {
   if (!room || !Array.isArray(room.members)) return [];
   return room.members
-    .filter(
-      (m) =>
-        m.status === "active" &&
-        !m.isRemote &&
-        !m.hasPendingWake &&
-        (m.runtimeState ?? "idle") === "idle" &&
-        m.memberId !== excludeMemberId,
-    )
+    .filter((m) => {
+      if (m.memberId === excludeMemberId) return false;
+      if (m.hasPendingWake) return false;
+      if ((m.runtimeState ?? "idle") !== "idle") return false;
+      if (board) {
+        return evaluateMemberAvailability(m, board).available;
+      }
+      return m.status === "active" && !m.isRemote;
+    })
     .sort(
       (a, b) =>
         ((a.replyFailureCount ?? 0) > 0 ? 1 : 0) - ((b.replyFailureCount ?? 0) > 0 ? 1 : 0) ||
@@ -165,7 +172,7 @@ export function evaluateDispatchReadiness({
 }) {
   const byShortId = new Map((board?.tasks ?? []).map((t) => [t.shortId, t]));
   const depState = computeTaskDependencyState(task, byShortId);
-  const idleCandidates = listIdleCandidates(room, targetMember?.memberId ?? null);
+  const idleCandidates = listIdleCandidates(room, targetMember?.memberId ?? null, board);
 
   if (!room) {
     return { canDispatchNow: false, queueReason: "no_room", targetMember: null, depState, idleCandidates };
@@ -191,28 +198,24 @@ export function evaluateDispatchReadiness({
     const hadAssignee = !isTaskUnassigned(task);
     return {
       canDispatchNow: false,
-      queueReason: hadAssignee ? "member_removed" : "unassigned",
+      queueReason: hadAssignee
+        ? "member_removed"
+        : task.roleGroupId
+          ? "role_group_unassigned"
+          : "unassigned",
       targetMember: null,
       depState,
       idleCandidates,
     };
   }
-  if (effectiveTarget.status === "removed") {
+  const avail = evaluateMemberAvailability(effectiveTarget, board, { allowRemote: true });
+  if (!avail.available) {
     return {
       canDispatchNow: false,
-      queueReason: "member_removed",
+      queueReason: avail.unavailableReason,
       targetMember: effectiveTarget,
       depState,
-      idleCandidates: listIdleCandidates(room, effectiveTarget.memberId),
-    };
-  }
-  if (effectiveTarget.status === "muted") {
-    return {
-      canDispatchNow: false,
-      queueReason: "member_muted",
-      targetMember: effectiveTarget,
-      depState,
-      idleCandidates: listIdleCandidates(room, effectiveTarget.memberId),
+      idleCandidates: listIdleCandidates(room, effectiveTarget.memberId, board),
     };
   }
   if (effectiveTarget.runtimeState === "running" || effectiveTarget.hasPendingWake === true) {
@@ -221,7 +224,7 @@ export function evaluateDispatchReadiness({
       queueReason: "member_busy",
       targetMember: effectiveTarget,
       depState,
-      idleCandidates: listIdleCandidates(room, effectiveTarget.memberId),
+      idleCandidates: listIdleCandidates(room, effectiveTarget.memberId, board),
     };
   }
   if (effectiveTarget.runtimeState === "waiting") {
@@ -230,7 +233,7 @@ export function evaluateDispatchReadiness({
       queueReason: "member_waiting",
       targetMember: effectiveTarget,
       depState,
-      idleCandidates: listIdleCandidates(room, effectiveTarget.memberId),
+      idleCandidates: listIdleCandidates(room, effectiveTarget.memberId, board),
     };
   }
   if (!bridgeAvailable) {
@@ -239,7 +242,7 @@ export function evaluateDispatchReadiness({
       queueReason: "bridge_offline",
       targetMember: effectiveTarget,
       depState,
-      idleCandidates: listIdleCandidates(room, effectiveTarget.memberId),
+      idleCandidates: listIdleCandidates(room, effectiveTarget.memberId, board),
     };
   }
 
@@ -248,7 +251,7 @@ export function evaluateDispatchReadiness({
     queueReason: null,
     targetMember: effectiveTarget,
     depState,
-    idleCandidates: listIdleCandidates(room, effectiveTarget.memberId),
+    idleCandidates: listIdleCandidates(room, effectiveTarget.memberId, board),
   };
 }
 
@@ -267,6 +270,7 @@ export class GroupTaskDispatcher {
   #hostDataDir;
   #bridge;
   #getAutoDispatchEnabled;
+  #getAutoFailoverEnabled;
   #getDefaultLocale;
   #pollIntervalMs;
   #idleStableMs;
@@ -285,6 +289,7 @@ export class GroupTaskDispatcher {
     hostDataDir,
     bridge,
     getAutoDispatchEnabled = () => false,
+    getAutoFailoverEnabled = () => false,
     getDefaultLocale = () => "zh-CN",
     pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
     idleStableMs = DEFAULT_IDLE_STABLE_MS,
@@ -295,6 +300,7 @@ export class GroupTaskDispatcher {
     this.#hostDataDir = hostDataDir;
     this.#bridge = bridge;
     this.#getAutoDispatchEnabled = getAutoDispatchEnabled;
+    this.#getAutoFailoverEnabled = getAutoFailoverEnabled;
     this.#getDefaultLocale = getDefaultLocale;
     this.#pollIntervalMs = Math.max(200, pollIntervalMs);
     this.#idleStableMs = Math.max(0, idleStableMs);
@@ -305,6 +311,7 @@ export class GroupTaskDispatcher {
   getStatus() {
     return {
       enabled: Boolean(this.#getAutoDispatchEnabled()),
+      autoFailoverEnabled: Boolean(this.#getAutoFailoverEnabled()),
       watching: this.#timer !== null,
       pollIntervalMs: this.#pollIntervalMs,
       idleStableMs: this.#idleStableMs,
@@ -637,6 +644,81 @@ export class GroupTaskDispatcher {
           });
 
           if (!readiness.canDispatchNow) {
+            const failoverReasons = new Set([
+              "member_removed",
+              "member_muted",
+              "member_unavailable",
+              "member_reply_failure",
+              "role_group_unassigned",
+            ]);
+            if (
+              this.#getAutoFailoverEnabled() &&
+              failoverReasons.has(readiness.queueReason) &&
+              readiness.depState.ready &&
+              !room.relayPaused
+            ) {
+              const priorAutoCount = freshTask.autoFailoverCount ?? 0;
+              const sameGroup = findFallbackCandidates(freshTask, room, freshBoard, {
+                sameGroupOnly: true,
+              });
+              const chosen = sameGroup.find((c) => !c.previouslyHandedOff) ?? null;
+              if (chosen && priorAutoCount < MAX_AUTO_FAILOVER_PER_TASK) {
+                const toMember = room.members.find((m) => m.memberId === chosen.memberId) ?? null;
+                if (toMember) {
+                  const locale = this.#getDefaultLocale();
+                  const packet = buildHandoffPacket({
+                    task: freshTask,
+                    room,
+                    fromMember: readiness.targetMember,
+                    fromName: freshTask.assignee,
+                    toMember,
+                    reason: readiness.queueReason,
+                    locale,
+                  });
+                  await this.#store
+                    .updateTask(initialBoard.scopeId, freshTask.id, {
+                      assignee: formatMemberLabel(toMember),
+                      assigneeMemberId: toMember.memberId,
+                      roleGroupId: freshTask.roleGroupId || chosen.groupId || null,
+                      dispatchState: "queued",
+                      queueReason: chosen.isIdle ? "failover_ready" : "member_busy",
+                      dispatchMessage: packet.text.slice(0, 500),
+                      autoFailoverCount: priorAutoCount + 1,
+                      handoffEntry: {
+                        at: new Date().toISOString(),
+                        fromMemberId: readiness.targetMember?.memberId ?? freshTask.assigneeMemberId ?? null,
+                        fromName: readiness.targetMember?.displayName ?? freshTask.assignee ?? null,
+                        toMemberId: toMember.memberId,
+                        toName: formatMemberLabel(toMember),
+                        reason: readiness.queueReason,
+                        note: null,
+                        actor: "board-failover",
+                        mode: "queue",
+                        fromCwd: packet.fromCwd,
+                        toCwd: packet.toCwd,
+                        auto: true,
+                      },
+                      actor: "board-failover",
+                    })
+                    .catch(() => undefined);
+                  continue;
+                }
+              } else if (priorAutoCount >= MAX_AUTO_FAILOVER_PER_TASK) {
+                const isZh = String(this.#getDefaultLocale()).toLowerCase().startsWith("zh");
+                await this.#store
+                  .updateTask(initialBoard.scopeId, freshTask.id, {
+                    status: "blocked",
+                    needsHuman: true,
+                    dispatchState: "none",
+                    progressNote: isZh
+                      ? `自动故障转移已达上限（${MAX_AUTO_FAILOVER_PER_TASK} 次），请人工或领队指定接手角色。`
+                      : `Auto-failover limit (${MAX_AUTO_FAILOVER_PER_TASK}) reached; please reassign manually.`,
+                    actor: "board-failover",
+                  })
+                  .catch(() => undefined);
+                continue;
+              }
+            }
             // Keep stored queueReason fresh so UI reflects live reason (e.g. member_busy -> relay_paused)
             if (readiness.queueReason && readiness.queueReason !== freshTask.queueReason) {
               await this.#store

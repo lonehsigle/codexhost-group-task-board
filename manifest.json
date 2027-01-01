@@ -5,10 +5,10 @@
     "en": "Group Task Board (MCP)",
     "zh-CN": "群聊任务协同看板 (MCP)"
   },
-  "version": "1.10.0",
+  "version": "1.11.0",
   "description": {
-    "en": "Shared Group Chat task board & local MCP server for CodexHost v0.45–v0.70+: Lightweight Mode, persisted member reply-failure health, opt-in background delegation, deliverable preview & conflict protection.",
-    "zh-CN": "面向 CodexHost v0.45–v0.70+ 的群聊任务协同看板与本地 MCP 服务：适配轻量协作与成员回复故障态感知，支持后台委派与外脑报告联动、交付预览与按需自动派发。"
+    "en": "Shared Group Chat task board & local MCP server for CodexHost v0.45–v0.70+: role groups, member availability drain, structured handoff, optional auto-failover, background delegation & deliverable preview.",
+    "zh-CN": "面向 CodexHost v0.45–v0.70+ 的群聊任务协同看板与本地 MCP 服务：支持角色组与替补池、成员停用排空、结构化交接与可选自动故障转移、后台委派与交付预览。"
   },
   "details": {
     "en": "Decouples **CodexHost Multi-Harness Group Chat** discussion (message timeline) from live execution state (shared task board) across **Codex Desktop** and **CH Web** — fully adapted for **CodexHost v0.45–v0.70+** (persisted member `replyFailure` health badges & healthy-first candidate ranking, Codex Desktop custom surface background inheritance, Lightweight Mode routing & `recipientMemberIds`, explicit named dispatch client token `hostClientToken` for v0.65+ group posting, opt-in **Background Delegation** with `group-knowledge-base` staging report handoff, structured `systemNotice` / `schedule` / `uiCardId` parsing, native subagent activity aggregation, interactive Q&A receipts, per-member worktree cwd matching, Desktop Shell in-place navigation via `ctx.windows.showHost`, 2 MiB IPC guard & private whisper isolation).\n\n## Key Features\n\n- **CodexHost v0.70+ Member Health & Lightweight Mode Adaptation**: Parses persisted member `replyFailure` (`count` / `triggerSeq`) to display compact failure badges on roster chips, warn in assignee selectors, expose `reply_failures:N` in MCP room context, and rank healthy idle candidates ahead of failing seats; recognizes room `lightweightMode` / `lightweightActive` and `recipientMemberIds`; inherits Codex Desktop `--codexhost-resolved-surface-bg`; supports explicit named `dispatch` client tokens (`hostClientToken` or `CODEXHOST_CLIENT_TOKEN`) paired with `external-client-endpoint.json` for v0.65+ group posting.\n- **Opt-In Background Delegation (`group_task_delegate`)**: Toggle **Background delegation** on from the sidebar or command page (mutually exclusive with Auto-Dispatch) to run independent tasks in isolated child sessions outside the group chat. Reuses each member's harness, role, and workspace, serializes writable tasks per overlapping workspace while allowing read-only runs in parallel (up to 4 concurrent runs), persists state across restarts with idempotent `requestId`, saves full reports into sibling `group-knowledge-base` staging (with local `reports/` fallback), and wakes the room leader once with a concise receipt when the batch finishes.\n- **Three Collaboration Modes (Manual Default + Auto-Dispatch / Background Delegation)**: Defaults to lightweight **Manual Collaboration** (8 core MCP tools); toggle **Auto-Dispatch Collaboration** (10 MCP tools: busy-member queue, idle auto-dispatch, atomic `group_task_claim` & `group_task_dispatch`) or **Background Delegation** (9 MCP tools: adds `group_task_delegate`) hot without restarting MCP.\n- **In-Place Right Sidebar & Cross-Room Command Page**: Native **Task Board** tab in the Group Chat right sidebar with dynamic badge counts, smart room/thread binding, quick-create from chat messages, inline quick-reassign, plus a cross-room overview page aggregating **Needs you**, **Active / Blocked**, and **Queued / Claimable** queues.\n- **Prerequisites, Priorities & Built-In Artifact Previewer**: Multi-row `blockedBy` prerequisites, Markdown detail preview, optimistic `revision` conflict protection, and a read-only **Artifact Previewer** for Markdown, code/text, images, audio/video, directories, and external URLs.\n- **Built-In Standard Local MCP Server**: Runs on `127.0.0.1:39741` (hot-reconfigurable), exposing **Streamable HTTP (`/mcp`)**, **Legacy SSE (`/sse`)**, and an auto-generated zero-dependency **stdio bridge** (`mcp-stdio-bridge.mjs`).\n\n## Privacy & Security\n\n- **100% local & zero dependencies**: Pure Node built-ins, loopback-only (`127.0.0.1`) with `Host`/`Origin` DNS-rebinding checks and optional `Bearer Token`.\n- **Explicit Host client auth**: Respects CodexHost v0.65+ external client boundaries (`codexhost client add group-task-board --scope dispatch`) without bypassing Host access controls.",
@@ -139,6 +139,19 @@
       "description": {
         "en": "Off by default. Runs tasks in separate sessions outside the group chat and wakes the leader once when they finish. These sessions have full access and do not ask for approval, whatever the member's own permission mode is. Takes precedence over auto-dispatch.",
         "zh-CN": "默认关闭。把任务派到群外的独立会话执行，全部结束后唤醒领队一次。这些会话拥有完全访问权限，不逐项请求批准，也不受成员自身权限模式约束。与自动派发同时开启时以本项为准。"
+      },
+      "default": false
+    },
+    {
+      "key": "autoFailoverOnUnavailable",
+      "type": "boolean",
+      "label": {
+        "en": "Auto-failover to role group fallback when assignee is unavailable",
+        "zh-CN": "负责人不可用时自动切换至同角色组替补"
+      },
+      "description": {
+        "en": "Off by default (highlights affected tasks for one-click manual/leader handoff). When enabled alongside Auto-Dispatch or Background Delegation, queued or failed tasks automatically shift to the next healthy peer in the same role group (max 2 automatic hops per task).",
+        "zh-CN": "默认关闭（高亮提示受影响任务并提供一键转交替补）。与自动派发或后台委派配合开启后，若负责人被移出、静音、标为暂不可用、连续回复失败或后台失败，自动按角色组顺序切换给健康替补（单任务最多自动转移 2 次防死循环）。"
       },
       "default": false
     }

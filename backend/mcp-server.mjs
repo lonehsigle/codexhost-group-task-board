@@ -7,6 +7,13 @@ import {
 } from "./dispatcher.mjs";
 import { MAX_DELEGATE_TASKS } from "./delegator.mjs";
 import {
+  evaluateMemberAvailability,
+  evaluateTaskHandoffNeed,
+  findFallbackCandidates,
+  resolveRoleGroupRef,
+  resolveRoleGroups,
+} from "./handoff.mjs";
+import {
   formatMemberLabel,
   getRoomLeader,
   listGroupRooms,
@@ -34,7 +41,7 @@ import {
 
 const SERVER_INFO = {
   name: "codexhost-group-task-board",
-  version: "1.10.0",
+  version: "1.11.0",
 };
 const EXPECTED_REVISION = {
   type: "integer",
@@ -218,6 +225,11 @@ export const MCP_TOOL_DEFINITIONS = [
           type: "string",
           description: "Optional assignee displayName, handle, memberId, or 'leader' to assign the room leader.",
         },
+        roleGroup: {
+          type: "string",
+          description:
+            "Optional role group ID, name, or 'role:<slug>' to associate fallback peers (if assignee is omitted, automatically picks the healthiest available member in this group).",
+        },
         actor: {
           type: "string",
           description: "Optional caller identity (plain displayName, e.g. 'Architect' or 'human').",
@@ -281,6 +293,28 @@ export const MCP_TOOL_DEFINITIONS = [
         assignee: {
           type: ["string", "null"],
           description: "New assignee displayName/handle/memberId/'leader', or null/'none' to unassign.",
+        },
+        roleGroup: {
+          type: ["string", "null"],
+          description: "Optional role group ID, name, or 'role:<slug>' to attach as fallback pool (pass null/empty to clear).",
+        },
+        handoff: {
+          type: "boolean",
+          description:
+            "When true, executes a structured handoff to 'assignee' (or auto-picks the best healthy fallback from the task's role group if assignee is omitted), safely cancelling any active background run and packing prior progress/artifacts/workspace notes.",
+        },
+        handoffReason: {
+          type: "string",
+          description: "Optional reason for handoff (e.g. 'quota_exhausted', 'member_unavailable', 'reply_failure').",
+        },
+        handoffNote: {
+          type: "string",
+          description: "Optional extra instructions passed in the structured handoff packet to the incoming member.",
+        },
+        handoffAction: {
+          type: "string",
+          enum: ["wake", "queue", "background"],
+          description: "Action after handoff: 'wake' (post @mention with handoff packet, default), 'queue' (reassign to todo/queue), or 'background' (re-run via background delegation).",
         },
         actor: { type: "string", description: "Caller identity recorded as updater/assigner." },
         needsHuman: { type: "boolean" },
@@ -589,6 +623,7 @@ export class McpTaskServer {
   #bridge;
   #dispatcher;
   #delegator;
+  #handoffTask;
   #isAutoCollabEnabled;
   #server = null;
   #port = 0;
@@ -605,9 +640,11 @@ export class McpTaskServer {
     bridge = null,
     dispatcher = null,
     delegator = null,
+    handoffTask = null,
     isAutoCollabEnabled = null,
   }) {
     this.#delegator = delegator;
+    this.#handoffTask = typeof handoffTask === "function" ? handoffTask : null;
     this.#store = store;
     this.#hostDataDir = hostDataDir;
     this.#bridge = bridge;
@@ -955,7 +992,13 @@ export class McpTaskServer {
       const queuedTasks = autoCollabEnabled
         ? board.tasks.filter((t) => t.status === "todo" && t.dispatchState === "queued")
         : [];
-      const idleCandidates = listIdleCandidates(room, callerMember?.memberId ?? null);
+      const idleCandidates = listIdleCandidates(room, callerMember?.memberId ?? null, board);
+      const roleGroups = room ? resolveRoleGroups(room, board) : [];
+      const handoffNeeds = room
+        ? board.tasks
+            .map((t) => evaluateTaskHandoffNeed(t, room, board))
+            .filter((item) => item !== null)
+        : [];
 
       const lines = [
         `## Group Room Context: ${room ? room.title : scopeId}`,
@@ -973,9 +1016,13 @@ export class McpTaskServer {
             "- **Roster & Live Workload (plain names without '@')**:",
             ...activeMembers.map((m) => {
               const wl = memberWorkload.get(m.memberId) ?? { inProgressCount: 0, queuedCount: 0, todoCount: 0 };
+              const avail = evaluateMemberAvailability(m, board);
               const flags = [];
               if (m.isLeader) flags.push("leader");
               if (m.status === "muted") flags.push("muted");
+              if (avail.manualUnavailable) {
+                flags.push(avail.manualReason ? `unavailable:${avail.manualReason}` : "unavailable");
+              }
               if (m.runtimeState === "running") flags.push("working");
               else if (m.runtimeState === "waiting") flags.push(`waiting:${m.pendingKind || "human"}`);
               else flags.push("idle");
@@ -989,6 +1036,35 @@ export class McpTaskServer {
               const roleStr = m.roleName ? ` (${m.roleName})` : "";
               const noteStr = m.note ? ` — ${m.note}` : "";
               return `  - ${m.displayName}${roleStr} [${flags.join(", ")}]${noteStr}`;
+            }),
+          );
+        }
+        if (roleGroups.length > 0) {
+          const memberById = new Map(room.members.map((m) => [m.memberId, m]));
+          lines.push(
+            "- **Role Groups (Fallback Pools, ordered primary -> fallback)**:",
+            ...roleGroups.map((g) => {
+              const chain = g.memberIds
+                .map((mid) => {
+                  const m = memberById.get(mid);
+                  if (!m) return null;
+                  const avail = evaluateMemberAvailability(m, board);
+                  return avail.available ? m.displayName : `${m.displayName} (unavailable)`;
+                })
+                .filter(Boolean)
+                .join(" -> ");
+              return `  - ${g.name}${g.implicit ? " [auto roleSlug]" : ""} (\`${g.id}\`): ${chain || "empty"} (${g.availableMemberIds.length}/${g.activeMemberIds.length} available)`;
+            }),
+          );
+        }
+        if (handoffNeeds.length > 0) {
+          lines.push(
+            "- **Tasks Needing Reassignment / Handoff (call `group_task_update` with `handoff: true`)**:",
+            ...handoffNeeds.map((item) => {
+              const rec = item.recommendedTarget
+                ? ` -> recommended fallback: ${item.recommendedTarget.displayName}${item.recommendedTarget.groupName ? ` (${item.recommendedTarget.groupName})` : ""}`
+                : " -> no available fallback in room";
+              return `  - #${item.shortId} [${item.reason}${item.detail ? `: ${item.detail}` : ""}]${rec}`;
             }),
           );
         }
@@ -1055,6 +1131,8 @@ export class McpTaskServer {
           guidance,
           boardVersion: board.boardVersion,
           counts,
+          roleGroups,
+          handoffNeeds,
           yourClaimableTasks: claimableForCaller.assignedReady,
           yourWaitingDepsTasks: claimableForCaller.assignedWaitingDeps,
           unassignedReadyTasks: claimableForCaller.unassignedReady,
@@ -1207,6 +1285,27 @@ export class McpTaskServer {
           ),
         );
       }
+      if (t.roleGroupId) {
+        const groups = room ? resolveRoleGroups(room, found.board) : [];
+        const matchedGroup = resolveRoleGroupRef(groups, t.roleGroupId);
+        lines.push(`- **Role Group**: ${matchedGroup ? `${matchedGroup.name} (\`${matchedGroup.id}\`)` : `\`${t.roleGroupId}\``}`);
+      }
+      const handoffNeed = room ? evaluateTaskHandoffNeed(t, room, found.board) : null;
+      if (handoffNeed) {
+        const rec = handoffNeed.recommendedTarget
+          ? ` (recommended fallback: ${handoffNeed.recommendedTarget.displayName})`
+          : "";
+        lines.push(`- **Reassignment Needed**: ${handoffNeed.reason}${handoffNeed.detail ? ` — ${handoffNeed.detail}` : ""}${rec}`);
+      }
+      if (Array.isArray(t.handoffHistory) && t.handoffHistory.length > 0) {
+        lines.push(
+          "- **Handoff History**:",
+          ...t.handoffHistory.slice(-5).map(
+            (h) =>
+              `  - ${h.at}: ${h.fromName ?? "unassigned"} -> ${h.toName ?? "unknown"} [${h.reason ?? "manual"}${h.auto ? ", auto" : ""}]${h.note ? ` — ${h.note}` : ""}`,
+          ),
+        );
+      }
       if (t.detail) lines.push("", "#### Detail", t.detail);
       return {
         text: lines.join("\n"),
@@ -1215,14 +1314,36 @@ export class McpTaskServer {
           boardVersion: found.boardVersion,
           task: t,
           dependencies: depState,
+          handoffNeed,
           sourceMessage,
         },
       };
     }
 
     if (name === "group_task_create") {
-      const resolvedMember =
+      const preBoard = await this.#store.getBoard(scopeId);
+      const groups = room ? resolveRoleGroups(room, preBoard) : [];
+      const resolvedGroup =
+        typeof args.roleGroup === "string" && args.roleGroup.trim()
+          ? resolveRoleGroupRef(groups, args.roleGroup.trim())
+          : null;
+      const effectiveRoleGroupId =
+        resolvedGroup?.id ??
+        (typeof args.roleGroup === "string" && args.roleGroup.trim() ? args.roleGroup.trim() : null);
+
+      let resolvedMember =
         typeof args.assignee === "string" ? resolveMemberRef(room, args.assignee) : null;
+      if (!resolvedMember && !args.assignee && resolvedGroup && room) {
+        const groupCandidates = findFallbackCandidates(
+          { roleGroupId: resolvedGroup.id, handoffHistory: [] },
+          room,
+          preBoard,
+          { sameGroupOnly: true },
+        );
+        if (groupCandidates[0]) {
+          resolvedMember = room.members.find((m) => m.memberId === groupCandidates[0].memberId) ?? null;
+        }
+      }
       const normalizedAssignee = resolvedMember
         ? formatMemberLabel(resolvedMember)
         : typeof args.assignee === "string" && stripLeadingAt(args.assignee)
@@ -1241,6 +1362,7 @@ export class McpTaskServer {
         blockedBy: args.blockedBy,
         assignee: normalizedAssignee,
         assigneeMemberId: resolvedMember?.memberId ?? null,
+        roleGroupId: effectiveRoleGroupId,
         actor,
         needsHuman: args.needsHuman === true,
         progressNote: args.progressNote,
@@ -1568,7 +1690,75 @@ export class McpTaskServer {
     }
 
     if (name === "group_task_update") {
+      const actor =
+        typeof args.actor === "string" && stripLeadingAt(args.actor)
+          ? resolveActorDisplay(args.actor, room)
+          : callerMember
+            ? formatMemberLabel(callerMember)
+            : "agent";
+
+      // Structured handoff flow (reuses shared handoffTask service when `handoff: true`)
+      if (args.handoff === true && this.#handoffTask) {
+        const res = await this.#handoffTask({
+          scopeId,
+          taskSelector: args.task,
+          toAssignee: typeof args.assignee === "string" ? args.assignee : null,
+          roleGroupId: args.roleGroup !== undefined ? args.roleGroup : undefined,
+          reason: typeof args.handoffReason === "string" ? args.handoffReason : null,
+          note: typeof args.handoffNote === "string" ? args.handoffNote : null,
+          action:
+            args.handoffAction === "queue" || args.handoffAction === "background"
+              ? args.handoffAction
+              : "wake",
+          actor,
+        });
+        const lines = [
+          `Handed off task #${res.task.shortId} "${res.task.title}" from ${res.fromName ?? "unassigned"} to ${res.toName} (reason: ${res.reason}, board v${res.board.boardVersion}).`,
+        ];
+        if (res.stoppedBackground) {
+          lines.push("Stopped the previous active background run before reassigning.");
+        }
+        if (res.wake.backgroundStarted) {
+          lines.push(`Queued a new background delegation run for ${res.toName} with the handoff context.`);
+        } else if (res.wake.sent) {
+          lines.push(`Woke ${res.toName} in Group Chat with the structured handoff packet (msg #${res.wake.seq ?? "?"}).`);
+        } else if (res.wake.blockedByLocalCli) {
+          lines.push(
+            `Board reassigned to ${res.toName}, but CodexHost v0.65+ blocked local-cli group posting. Mention ${res.toName} directly in Group Chat with the handoff summary below:`,
+            "",
+            res.packet.text,
+          );
+        } else if (res.wake.queued) {
+          lines.push(`Queued for ${res.toName} to auto-dispatch once idle.`);
+        }
+        return {
+          text: lines.join("\n"),
+          structured: {
+            scopeId,
+            boardVersion: res.board.boardVersion,
+            handedOff: true,
+            fromName: res.fromName,
+            toName: res.toName,
+            toMemberId: res.toMemberId,
+            reason: res.reason,
+            task: res.task,
+            wake: res.wake,
+            handoffPacket: res.packet.text,
+          },
+        };
+      }
+
       const patch = { ...args };
+      if (args.roleGroup !== undefined) {
+        if (args.roleGroup === null || String(args.roleGroup).trim() === "") {
+          patch.roleGroupId = null;
+        } else {
+          const curBoard = await this.#store.getBoard(scopeId);
+          const groups = room ? resolveRoleGroups(room, curBoard) : [];
+          const resolvedGroup = resolveRoleGroupRef(groups, String(args.roleGroup).trim());
+          patch.roleGroupId = resolvedGroup ? resolvedGroup.id : String(args.roleGroup).trim();
+        }
+      }
       if (args.assignee !== undefined && args.assignee !== null) {
         const trimmed = stripLeadingAt(String(args.assignee));
         if (trimmed === "" || trimmed.toLowerCase() === "none") {
@@ -1580,13 +1770,7 @@ export class McpTaskServer {
           patch.assigneeMemberId = resolvedMember?.memberId ?? null;
         }
       }
-      if (typeof patch.actor === "string" && stripLeadingAt(patch.actor)) {
-        patch.actor = resolveActorDisplay(patch.actor, room);
-      } else if (callerMember) {
-        patch.actor = formatMemberLabel(callerMember);
-      } else {
-        patch.actor = "agent";
-      }
+      patch.actor = actor;
       const { board, task, changed, newlyUnblocked } = await this.#store.updateTask(
         scopeId,
         args.task,

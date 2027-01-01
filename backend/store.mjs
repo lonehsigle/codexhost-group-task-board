@@ -16,6 +16,13 @@ export const MAX_BLOCKED_BY = 10;
 export const MAX_BLOCKED_BY_TEXT_LENGTH = 200;
 export const MAX_ARTIFACT_PATH_LENGTH = 4_096;
 export const MAX_ARTIFACT_LABEL_LENGTH = 120;
+export const MAX_ROLE_GROUPS = 24;
+export const MAX_ROLE_GROUP_MEMBERS = 32;
+export const MAX_ROLE_GROUP_NAME_LENGTH = 60;
+export const MAX_HANDOFF_HISTORY_ITEMS = 12;
+export const MAX_HANDOFF_REASON_LEN = 160;
+export const MAX_HANDOFF_NOTE_LEN = 600;
+export const MAX_UNAVAILABLE_REASON_LEN = 160;
 
 const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif", "ico"]);
 const VIDEO_EXTS = new Set(["mp4", "webm", "mov", "m4v", "ogv", "mkv"]);
@@ -217,8 +224,114 @@ function emptyBoard(scopeId) {
     boardVersion: 0,
     nextShortId: 1,
     updatedAt: null,
+    roleGroups: [],
+    memberAvailability: {},
     tasks: [],
   };
+}
+
+function sanitizeRoleGroup(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const id = typeof raw.id === "string" && raw.id.trim() ? raw.id.trim().slice(0, 80) : "";
+  const name =
+    typeof raw.name === "string" && raw.name.trim()
+      ? raw.name.trim().slice(0, MAX_ROLE_GROUP_NAME_LENGTH)
+      : "";
+  if (!id || !name) return null;
+  const memberIds = [];
+  const seen = new Set();
+  for (const item of Array.isArray(raw.memberIds) ? raw.memberIds : []) {
+    const mid = typeof item === "string" ? item.trim() : "";
+    if (!mid || seen.has(mid)) continue;
+    seen.add(mid);
+    memberIds.push(mid);
+    if (memberIds.length >= MAX_ROLE_GROUP_MEMBERS) break;
+  }
+  const now = new Date().toISOString();
+  return {
+    id,
+    name,
+    memberIds,
+    createdAt: typeof raw.createdAt === "string" && raw.createdAt ? raw.createdAt : now,
+    updatedAt: typeof raw.updatedAt === "string" && raw.updatedAt ? raw.updatedAt : now,
+  };
+}
+
+function sanitizeRoleGroupsList(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  const out = [];
+  const seenIds = new Set();
+  for (const raw of rawList) {
+    const item = sanitizeRoleGroup(raw);
+    if (!item || seenIds.has(item.id)) continue;
+    seenIds.add(item.id);
+    out.push(item);
+    if (out.length >= MAX_ROLE_GROUPS) break;
+  }
+  return out;
+}
+
+function sanitizeMemberAvailabilityMap(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [key, entry] of Object.entries(raw)) {
+    const memberId = String(key ?? "").trim();
+    if (!memberId || memberId === "__proto__" || memberId === "constructor" || memberId === "prototype") {
+      continue;
+    }
+    if (!entry || typeof entry !== "object" || entry.status !== "unavailable") continue;
+    out[memberId] = {
+      status: "unavailable",
+      reason:
+        typeof entry.reason === "string" && entry.reason.trim()
+          ? entry.reason.trim().slice(0, MAX_UNAVAILABLE_REASON_LEN)
+          : null,
+      markedBy:
+        typeof entry.markedBy === "string" && entry.markedBy.trim()
+          ? stripLeadingAt(entry.markedBy).slice(0, 120) || "human"
+          : "human",
+      markedAt:
+        typeof entry.markedAt === "string" && entry.markedAt
+          ? entry.markedAt
+          : new Date().toISOString(),
+    };
+  }
+  return out;
+}
+
+function sanitizeHandoffEntry(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const at = typeof raw.at === "string" && raw.at ? raw.at : new Date().toISOString();
+  const str = (v, max = 160) =>
+    typeof v === "string" && v.trim() ? v.trim().slice(0, max) : null;
+  return {
+    at,
+    fromMemberId: str(raw.fromMemberId, 160),
+    fromName: str(raw.fromName, 160),
+    toMemberId: str(raw.toMemberId, 160),
+    toName: str(raw.toName, 160),
+    reason: str(raw.reason, MAX_HANDOFF_REASON_LEN),
+    note: str(raw.note, MAX_HANDOFF_NOTE_LEN),
+    actor: str(raw.actor, 120) || "human",
+    mode: raw.mode === "queue" || raw.mode === "background" ? raw.mode : "wake",
+    fromCwd: str(raw.fromCwd, MAX_ARTIFACT_PATH_LENGTH),
+    toCwd: str(raw.toCwd, MAX_ARTIFACT_PATH_LENGTH),
+    auto: raw.auto === true,
+  };
+}
+
+function sanitizeHandoffHistory(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  return rawList
+    .map(sanitizeHandoffEntry)
+    .filter((item) => item !== null)
+    .slice(-MAX_HANDOFF_HISTORY_ITEMS);
+}
+
+function normalizeRoleGroupId(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return trimmed ? trimmed.slice(0, 80) : null;
 }
 
 function normalizeDispatchState(raw, fallback = "none") {
@@ -322,6 +435,12 @@ function sanitizeStoredTask(raw) {
       typeof raw.assigneeMemberId === "string" && raw.assigneeMemberId.trim()
         ? raw.assigneeMemberId.trim()
         : null,
+    roleGroupId: normalizeRoleGroupId(raw.roleGroupId),
+    handoffHistory: sanitizeHandoffHistory(raw.handoffHistory),
+    autoFailoverCount:
+      Number.isInteger(raw.autoFailoverCount) && raw.autoFailoverCount >= 0
+        ? raw.autoFailoverCount
+        : 0,
     createdBy,
     assignedBy:
       typeof raw.assignedBy === "string" && raw.assignedBy.trim() ? raw.assignedBy.trim() : null,
@@ -746,6 +865,8 @@ export class TaskBoardStore {
           maxShortId + 1,
         ),
         updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : null,
+        roleGroups: sanitizeRoleGroupsList(parsed.roleGroups),
+        memberAvailability: sanitizeMemberAvailabilityMap(parsed.memberAvailability),
         tasks,
       };
     } catch {
@@ -801,6 +922,8 @@ export class TaskBoardStore {
                   ? parsed.nextShortId
                   : tasks.length + 1,
               updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : null,
+              roleGroups: sanitizeRoleGroupsList(parsed.roleGroups),
+              memberAvailability: sanitizeMemberAvailabilityMap(parsed.memberAvailability),
               tasks,
             };
           } catch {
@@ -882,6 +1005,9 @@ export class TaskBoardStore {
         blockedBy,
         assignee,
         assigneeMemberId,
+        roleGroupId: normalizeRoleGroupId(input.roleGroupId),
+        handoffHistory: [],
+        autoFailoverCount: 0,
         createdBy: actor,
         assignedBy: assignee ? actor : null,
         updatedBy: actor,
@@ -936,6 +1062,7 @@ export class TaskBoardStore {
         ...current,
         artifacts: [...current.artifacts],
         blockedBy: [...(current.blockedBy ?? [])],
+        handoffHistory: [...(current.handoffHistory ?? [])],
       };
       const actor =
         typeof patch.actor === "string" && stripLeadingAt(patch.actor)
@@ -1034,6 +1161,37 @@ export class TaskBoardStore {
           }
           changed = true;
         }
+      }
+
+      if (patch.roleGroupId !== undefined) {
+        const nextGroupId =
+          patch.roleGroupId === null || patch.roleGroupId === ""
+            ? null
+            : normalizeRoleGroupId(patch.roleGroupId);
+        if (nextGroupId !== next.roleGroupId) {
+          next.roleGroupId = nextGroupId;
+          changed = true;
+        }
+      }
+
+      if (patch.handoffEntry && typeof patch.handoffEntry === "object") {
+        const sanitizedEntry = sanitizeHandoffEntry(patch.handoffEntry);
+        if (sanitizedEntry) {
+          next.handoffHistory = [...next.handoffHistory, sanitizedEntry].slice(-MAX_HANDOFF_HISTORY_ITEMS);
+          changed = true;
+        }
+      }
+
+      if (patch.resetAutoFailover === true && next.autoFailoverCount !== 0) {
+        next.autoFailoverCount = 0;
+        changed = true;
+      } else if (
+        Number.isInteger(patch.autoFailoverCount) &&
+        patch.autoFailoverCount >= 0 &&
+        patch.autoFailoverCount !== next.autoFailoverCount
+      ) {
+        next.autoFailoverCount = patch.autoFailoverCount;
+        changed = true;
       }
 
       if (patch.dispatchState !== undefined || patch.recordDispatch === true) {
@@ -1406,6 +1564,142 @@ export class TaskBoardStore {
       board.updatedAt = now;
       await atomicWriteJson(this.#filePath(scopeId), board);
       return { board, removedCount };
+    });
+  }
+
+  /** Create or update an ordered custom role group on a room's task board. */
+  async saveRoleGroup(rawScopeId, input) {
+    const scopeId = validateScopeId(rawScopeId);
+    if (!input || typeof input !== "object") throw new Error("Role group payload is required");
+    const name = typeof input.name === "string" ? input.name.trim() : "";
+    if (!name) throw new Error("Role group name is required");
+    if (name.length > MAX_ROLE_GROUP_NAME_LENGTH) {
+      throw new Error(`Role group name must be at most ${MAX_ROLE_GROUP_NAME_LENGTH} characters`);
+    }
+    const memberIds = [];
+    const seen = new Set();
+    for (const rawMid of Array.isArray(input.memberIds) ? input.memberIds : []) {
+      const mid = typeof rawMid === "string" ? rawMid.trim() : "";
+      if (!mid || seen.has(mid)) continue;
+      seen.add(mid);
+      memberIds.push(mid);
+      if (memberIds.length >= MAX_ROLE_GROUP_MEMBERS) break;
+    }
+
+    return this.#withLock(scopeId, async () => {
+      const board = await this.#readUnlocked(scopeId);
+      const groups = [...(board.roleGroups ?? [])];
+      const now = new Date().toISOString();
+      const requestedId =
+        typeof input.id === "string" && input.id.trim() ? input.id.trim().slice(0, 80) : null;
+      const existingIdx = requestedId ? groups.findIndex((g) => g.id === requestedId) : -1;
+      const dupName = groups.find(
+        (g, i) => i !== existingIdx && g.name.toLowerCase() === name.toLowerCase(),
+      );
+      if (dupName) {
+        throw new Error(`Role group "${name}" already exists in this room.`);
+      }
+
+      let saved;
+      if (existingIdx !== -1) {
+        saved = {
+          ...groups[existingIdx],
+          name,
+          memberIds,
+          updatedAt: now,
+        };
+        groups[existingIdx] = saved;
+      } else {
+        if (groups.length >= MAX_ROLE_GROUPS) {
+          throw new Error(`Room reached the ${MAX_ROLE_GROUPS}-role-group limit.`);
+        }
+        saved = {
+          id: requestedId && !requestedId.startsWith("role:") ? requestedId : `grp_${randomUUID().slice(0, 8)}`,
+          name,
+          memberIds,
+          createdAt: now,
+          updatedAt: now,
+        };
+        groups.push(saved);
+      }
+
+      board.roleGroups = groups;
+      board.boardVersion += 1;
+      board.updatedAt = now;
+      await atomicWriteJson(this.#filePath(scopeId), board);
+      return { board, group: saved };
+    });
+  }
+
+  /** Delete a custom role group and detach it cleanly from any referencing tasks. */
+  async deleteRoleGroup(rawScopeId, groupId) {
+    const scopeId = validateScopeId(rawScopeId);
+    const targetId = typeof groupId === "string" ? groupId.trim() : "";
+    if (!targetId) throw new Error("groupId is required");
+    return this.#withLock(scopeId, async () => {
+      const board = await this.#readUnlocked(scopeId);
+      const groups = [...(board.roleGroups ?? [])];
+      const idx = groups.findIndex((g) => g.id === targetId);
+      if (idx === -1) throw new Error(`Role group not found: ${targetId}`);
+      const [deleted] = groups.splice(idx, 1);
+      const now = new Date().toISOString();
+      board.roleGroups = groups;
+      for (let i = 0; i < board.tasks.length; i += 1) {
+        if (board.tasks[i].roleGroupId === targetId) {
+          board.tasks[i] = {
+            ...board.tasks[i],
+            roleGroupId: null,
+            revision: board.tasks[i].revision + 1,
+            updatedAt: now,
+          };
+        }
+      }
+      board.boardVersion += 1;
+      board.updatedAt = now;
+      await atomicWriteJson(this.#filePath(scopeId), board);
+      return { board, deleted };
+    });
+  }
+
+  /** Mark a member as manually unavailable (paused/drained) or restore them to available in this board. */
+  async setMemberAvailability(rawScopeId, memberId, { available = true, reason = null, actor = "human" } = {}) {
+    const scopeId = validateScopeId(rawScopeId);
+    const mid = typeof memberId === "string" ? memberId.trim() : "";
+    if (!mid) throw new Error("memberId is required");
+    return this.#withLock(scopeId, async () => {
+      const board = await this.#readUnlocked(scopeId);
+      const nextMap = { ...(board.memberAvailability ?? {}) };
+      const now = new Date().toISOString();
+      let changed = false;
+      if (available) {
+        if (mid in nextMap) {
+          delete nextMap[mid];
+          changed = true;
+        }
+      } else {
+        const cleanReason =
+          typeof reason === "string" && reason.trim()
+            ? reason.trim().slice(0, MAX_UNAVAILABLE_REASON_LEN)
+            : null;
+        const prev = nextMap[mid];
+        if (!prev || prev.status !== "unavailable" || prev.reason !== cleanReason) {
+          nextMap[mid] = {
+            status: "unavailable",
+            reason: cleanReason,
+            markedBy: stripLeadingAt(String(actor || "human")).slice(0, 120) || "human",
+            markedAt: now,
+          };
+          changed = true;
+        }
+      }
+      if (!changed) {
+        return { board, changed: false, availability: nextMap[mid] ?? { status: "available" } };
+      }
+      board.memberAvailability = nextMap;
+      board.boardVersion += 1;
+      board.updatedAt = now;
+      await atomicWriteJson(this.#filePath(scopeId), board);
+      return { board, changed: true, availability: nextMap[mid] ?? { status: "available" } };
     });
   }
 }

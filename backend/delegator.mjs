@@ -2,6 +2,13 @@ import { createHash } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import path from "node:path";
 import {
+  buildHandoffPacket,
+  evaluateMemberAvailability,
+  findFallbackCandidates,
+  MAX_AUTO_FAILOVER_PER_TASK,
+} from "./handoff.mjs";
+import {
+  formatMemberLabel,
   getGroupRoom,
   getRoomLeader,
   neutralizeMentions,
@@ -84,11 +91,41 @@ export function buildDelegatePrompt({ task, board, room, readOnly, message = nul
       return `- #${dep.shortId} ${dep.title}${dep.progressNote ? `: ${dep.progressNote}` : ""}${files ? ` [${files}]` : ""}`;
     });
   const files = task.artifacts.map((item) => `- ${item.path}`);
+  const latestHandoff =
+    Array.isArray(task.handoffHistory) && task.handoffHistory.length > 0
+      ? task.handoffHistory[task.handoffHistory.length - 1]
+      : null;
+  const handoffBlock = latestHandoff
+    ? (() => {
+        const lines = [];
+        if (zh) {
+          lines.push("# 交接上下文（接替前任继续推进）");
+          if (latestHandoff.fromName) lines.push(`- 原负责人：${latestHandoff.fromName}`);
+          if (latestHandoff.reason) lines.push(`- 移交原因：${latestHandoff.reason}`);
+          if (task.progressNote) lines.push(`- 前任进展：${task.progressNote}`);
+          if (latestHandoff.note) lines.push(`- 交接说明：${latestHandoff.note}`);
+          if (latestHandoff.fromCwd && latestHandoff.toCwd && latestHandoff.fromCwd !== latestHandoff.toCwd) {
+            lines.push(`- 工作区差异：前任目录为 \`${latestHandoff.fromCwd}\`，当前目录为 \`${latestHandoff.toCwd}\`，请先核对是否需要衔接前任变更。`);
+          }
+        } else {
+          lines.push("# Handoff Context (Resuming from Previous Owner)");
+          if (latestHandoff.fromName) lines.push(`- Previous owner: ${latestHandoff.fromName}`);
+          if (latestHandoff.reason) lines.push(`- Handoff reason: ${latestHandoff.reason}`);
+          if (task.progressNote) lines.push(`- Prior progress: ${task.progressNote}`);
+          if (latestHandoff.note) lines.push(`- Handoff note: ${latestHandoff.note}`);
+          if (latestHandoff.fromCwd && latestHandoff.toCwd && latestHandoff.fromCwd !== latestHandoff.toCwd) {
+            lines.push(`- Workspace difference: previous owner used \`${latestHandoff.fromCwd}\` while your workspace is \`${latestHandoff.toCwd}\`.`);
+          }
+        }
+        return lines.join("\n");
+      })()
+    : "";
   const parts = zh
     ? [
         `你在后台独立完成群聊「${room.title}」任务看板上的任务 #${task.shortId}。你看不到群聊内容，以下是全部已知信息。`,
         `# 任务\n${task.title}`,
         task.detail ? `# 说明\n${task.detail}` : "",
+        handoffBlock,
         message ? `# 补充要求\n${message}` : "",
         inputs.length ? `# 前置任务结论\n${inputs.join("\n")}` : "",
         files.length ? `# 相关文件\n${files.join("\n")}` : "",
@@ -112,6 +149,7 @@ export function buildDelegatePrompt({ task, board, room, readOnly, message = nul
         `You are completing task #${task.shortId} from the task board of group chat "${room.title}" on your own, in the background. You cannot see the chat; everything known is below.`,
         `# Task\n${task.title}`,
         task.detail ? `# Details\n${task.detail}` : "",
+        handoffBlock,
         message ? `# Additional instructions\n${message}` : "",
         inputs.length ? `# Results of prerequisite tasks\n${inputs.join("\n")}` : "",
         files.length ? `# Related files\n${files.join("\n")}` : "",
@@ -184,6 +222,7 @@ export class BackgroundDelegator {
   #bridge;
   #reports;
   #isEnabled;
+  #getAutoFailoverEnabled;
   #getLocale;
   #pollIntervalMs;
   #wakeBackoffMs;
@@ -201,6 +240,7 @@ export class BackgroundDelegator {
     bridge,
     reports,
     isEnabled = () => false,
+    getAutoFailoverEnabled = () => false,
     getLocale = () => "zh-CN",
     pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
     wakeBackoffMs = DEFAULT_WAKE_BACKOFF_MS,
@@ -210,6 +250,7 @@ export class BackgroundDelegator {
     this.#bridge = bridge;
     this.#reports = reports;
     this.#isEnabled = isEnabled;
+    this.#getAutoFailoverEnabled = getAutoFailoverEnabled;
     this.#getLocale = getLocale;
     this.#pollIntervalMs = Math.max(200, pollIntervalMs);
     this.#wakeBackoffMs = Math.max(0, wakeBackoffMs);
@@ -218,6 +259,7 @@ export class BackgroundDelegator {
   getStatus() {
     return {
       enabled: Boolean(this.#isEnabled()),
+      autoFailoverEnabled: Boolean(this.#getAutoFailoverEnabled()),
       watching: this.#timer !== null,
       lastWakeError: this.#lastWakeError,
       wakeBlockedByLocalCli: this.#wakeBlockedByLocalCli,
@@ -287,13 +329,15 @@ export class BackgroundDelegator {
     if (!room) throw new Error("Background delegation is only available for local Group Chat rooms.");
 
     // Validate the whole batch first so a bad selector never leaves half of it running.
+    let initialBoard = null;
     const found = [];
     for (const selector of selectors) {
       const item = await this.#store.getTask(scopeId, selector);
       if (!item) throw new Error(`Task not found: ${selector}`);
+      initialBoard = item.board;
       if (!found.some((task) => task.id === item.task.id)) found.push(item.task);
     }
-    for (const task of found) this.#assertStartable(task, room);
+    for (const task of found) this.#assertStartable(task, room, initialBoard);
 
     const now = new Date().toISOString();
     let board = null;
@@ -305,7 +349,7 @@ export class BackgroundDelegator {
         { dispatchState: "none", needsHuman: false, actor },
         {
           background: (run, current) => {
-            this.#assertStartable(current, room);
+            this.#assertStartable(current, room, initialBoard);
             return {
               state: "queued",
               attempt: (run?.attempt ?? 0) + 1,
@@ -326,18 +370,29 @@ export class BackgroundDelegator {
     return { board, room, tasks: started };
   }
 
-  #assertStartable(task, room) {
+  #assertStartable(task, room, board = null) {
     if (isTerminalTask(task)) throw new Error(`Task #${task.shortId} is already ${task.status}.`);
     if (isBackgroundActive(task)) throw new Error(`Task #${task.shortId} is already running in the background.`);
-    const problem = this.#memberProblem(task, room);
+    const problem = this.#memberProblem(task, room, board);
     if (problem) throw new Error(`Task #${task.shortId}: ${problem}`);
   }
 
-  #memberProblem(task, room) {
+  #memberProblem(task, room, board = null) {
     const { member } = resolveTaskAssigneeDisplay(task, room);
     if (!member) return "assign it to a group member first; the run uses that member's agent and workspace.";
-    if (member.status !== "active") return `${member.displayName} is ${member.status}. Assign an active member.`;
-    if (member.isRemote) return `${member.displayName} runs on another host, which background delegation does not support yet.`;
+    const avail = evaluateMemberAvailability(member, board);
+    if (!avail.available) {
+      if (avail.unavailableReason === "member_remote") {
+        return `${member.displayName} runs on another host, which background delegation does not support yet.`;
+      }
+      if (avail.unavailableReason === "member_unavailable") {
+        return `${member.displayName} is marked unavailable on this board${avail.manualReason ? ` (${avail.manualReason})` : ""}. Reassign to a fallback member first.`;
+      }
+      if (avail.unavailableReason === "member_reply_failure") {
+        return `${member.displayName} has ${avail.replyFailureCount} consecutive reply failures. Reassign to a healthy fallback member first.`;
+      }
+      return `${member.displayName} is ${member.status}. Assign an active member.`;
+    }
     if (!member.harnessId) return `${member.displayName} has no known agent type.`;
     if (!(member.cwd ?? room.defaultCwd)) return `${member.displayName} has no workspace directory.`;
     return null;
@@ -451,8 +506,85 @@ export class BackgroundDelegator {
     );
   }
 
-  #fail(scopeId, task, reason) {
+  async #fail(scopeId, task, reason) {
     const error = String(reason).slice(0, MAX_NOTE_LENGTH);
+    if (
+      this.#isEnabled() &&
+      this.#getAutoFailoverEnabled() &&
+      !isTerminalTask(task) &&
+      (task.autoFailoverCount ?? 0) < MAX_AUTO_FAILOVER_PER_TASK
+    ) {
+      const [room, board] = await Promise.all([
+        getGroupRoom(this.#hostDataDir, scopeId).catch(() => null),
+        this.#store.getBoard(scopeId).catch(() => null),
+      ]);
+      if (room && board) {
+        const candidates = findFallbackCandidates(task, room, board, { sameGroupOnly: true });
+        const picked = candidates.find((c) => {
+          if (c.previouslyHandedOff) return false;
+          const m = room.members.find((item) => item.memberId === c.memberId);
+          return Boolean(m && m.harnessId && (m.cwd ?? room.defaultCwd));
+        });
+        if (picked) {
+          const toMember = room.members.find((item) => item.memberId === picked.memberId);
+          const { member: fromMember } = resolveTaskAssigneeDisplay(task, room);
+          const packet = buildHandoffPacket({
+            task: { ...task, background: { ...task.background, error } },
+            room,
+            fromMember,
+            fromName: task.assignee,
+            toMember,
+            reason: "background_failed",
+            note: error,
+            locale: this.#getLocale(),
+          });
+          const now = new Date().toISOString();
+          const retried = await this.#transition(
+            scopeId,
+            task,
+            {
+              status: "todo",
+              needsHuman: false,
+              assignee: formatMemberLabel(toMember),
+              assigneeMemberId: toMember.memberId,
+              roleGroupId: task.roleGroupId || picked.groupId || null,
+              autoFailoverCount: (task.autoFailoverCount ?? 0) + 1,
+              handoffEntry: {
+                at: now,
+                fromMemberId: fromMember?.memberId ?? task.assigneeMemberId ?? null,
+                fromName: fromMember?.displayName ?? task.assignee ?? null,
+                toMemberId: toMember.memberId,
+                toName: formatMemberLabel(toMember),
+                reason: "background_failed",
+                note: error,
+                actor: "board-failover",
+                mode: "background",
+                fromCwd: packet.fromCwd,
+                toCwd: packet.toCwd,
+                auto: true,
+              },
+            },
+            {
+              state: "queued",
+              attempt: (task.background?.attempt ?? 1) + 1,
+              threadId: null,
+              prompt: null,
+              error: null,
+              outcome: null,
+              conclusion: null,
+              finishedAt: null,
+              notifiedAt: null,
+              queuedAt: now,
+              queueReason: null,
+            },
+          );
+          if (retried?.changed) {
+            await this.syncWatcher();
+            return retried;
+          }
+        }
+      }
+    }
     return this.#transition(
       scopeId,
       task,
@@ -505,7 +637,7 @@ export class BackgroundDelegator {
 
     for (const { board, task } of queued) {
       const room = await getGroupRoom(this.#hostDataDir, board.scopeId);
-      const problem = room ? this.#memberProblem(task, room) : "the group no longer exists.";
+      const problem = room ? this.#memberProblem(task, room, board) : "the group no longer exists.";
       if (problem) {
         await this.#fail(board.scopeId, task, problem);
         continue;

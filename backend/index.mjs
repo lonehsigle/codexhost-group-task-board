@@ -7,6 +7,16 @@ import {
   listIdleCandidates,
 } from "./dispatcher.mjs";
 import { BackgroundDelegator } from "./delegator.mjs";
+import {
+  buildHandoffPacket,
+  buildMemberAvailabilityMap,
+  evaluateMemberAvailability,
+  evaluateTaskHandoffNeed,
+  findFallbackCandidates,
+  listOpenTasksForMember,
+  resolveRoleGroupRef,
+  resolveRoleGroups,
+} from "./handoff.mjs";
 import { HostGroupBridge } from "./host-bridge.mjs";
 import { getMcpToolDefinitions, McpTaskServer } from "./mcp-server.mjs";
 import {
@@ -14,6 +24,7 @@ import {
   extractRoomIdFromRef,
   findGroupRoomBySessionRef,
   formatMemberLabel,
+  formatMemberMentionLink,
   getGroupRoom,
   getRoomLeader,
   listGroupRooms,
@@ -25,6 +36,8 @@ import {
 import { ReportStore } from "./reports.mjs";
 import {
   formatBoardMarkdownBrief,
+  isBackgroundActive,
+  resolveTaskAssigneeDisplay,
   stripLeadingAt,
   summarizeBoardCounts,
   TaskBoardStore,
@@ -131,6 +144,7 @@ const DEFAULT_SETTINGS = {
   defaultAssignLeader: true,
   autoDispatchOnIdle: false,
   backgroundDelegation: false,
+  autoFailoverOnUnavailable: false,
 };
 
 function normalizeSettings(raw) {
@@ -159,6 +173,7 @@ function normalizeSettings(raw) {
     (typeof input.autoDispatchOnIdle === "boolean"
       ? input.autoDispatchOnIdle
       : DEFAULT_SETTINGS.autoDispatchOnIdle);
+  const autoFailoverOnUnavailable = input.autoFailoverOnUnavailable === true;
   return {
     mcpEnabled,
     mcpPort,
@@ -168,6 +183,7 @@ function normalizeSettings(raw) {
     defaultAssignLeader,
     autoDispatchOnIdle,
     backgroundDelegation,
+    autoFailoverOnUnavailable,
   };
 }
 
@@ -180,7 +196,8 @@ function settingsEqual(a, b) {
     a.pollIntervalSec === b.pollIntervalSec &&
     a.defaultAssignLeader === b.defaultAssignLeader &&
     a.autoDispatchOnIdle === b.autoDispatchOnIdle &&
-    a.backgroundDelegation === b.backgroundDelegation
+    a.backgroundDelegation === b.backgroundDelegation &&
+    a.autoFailoverOnUnavailable === b.autoFailoverOnUnavailable
   );
 }
 
@@ -298,6 +315,7 @@ export async function activate(ctx) {
     hostDataDir,
     bridge,
     getAutoDispatchEnabled: () => settings.autoDispatchOnIdle,
+    getAutoFailoverEnabled: () => settings.autoFailoverOnUnavailable,
     getDefaultLocale: () => lastUiLocale,
     ...(ctx.__dispatcherOptions && typeof ctx.__dispatcherOptions === "object"
       ? ctx.__dispatcherOptions
@@ -309,14 +327,335 @@ export async function activate(ctx) {
     bridge,
     reports: new ReportStore({ hostDataDir, dataDir: ctx.dataDir }),
     isEnabled: () => settings.backgroundDelegation,
+    getAutoFailoverEnabled: () => settings.autoFailoverOnUnavailable,
     getLocale: () => lastUiLocale,
   });
+
+  function buildBoardCollaborationMeta(room, board) {
+    const roleGroups = resolveRoleGroups(room, board);
+    const memberAvailability = buildMemberAvailabilityMap(room, board);
+    const handoffNeeds = {};
+    if (room && board && Array.isArray(board.tasks)) {
+      for (const task of board.tasks) {
+        const need = evaluateTaskHandoffNeed(task, room, board);
+        if (need) handoffNeeds[task.id] = need;
+      }
+    }
+    return { roleGroups, memberAvailability, handoffNeeds };
+  }
+
+  /**
+   * Perform a safe, structured handoff of a task to a healthy replacement member
+   * (explicitly chosen or auto-picked from the task's role group / fallback pool).
+   */
+  async function handoffTask({
+    scopeId,
+    taskSelector,
+    toMemberId = null,
+    toAssignee = null,
+    roleGroupId = undefined,
+    reason = null,
+    note = null,
+    action = "wake", // "wake" | "queue" | "background"
+    force = false,
+    actor = "human",
+    locale = undefined,
+  }) {
+    const effectiveLocale = locale || lastUiLocale || "zh-CN";
+    const found = await store.getTask(scopeId, taskSelector);
+    if (!found) throw new Error(`Task not found: ${String(taskSelector)}`);
+    if (found.task.status === "done" || found.task.status === "cancelled") {
+      throw new Error(`Task #${found.task.shortId} is already ${found.task.status} and cannot be handed off.`);
+    }
+    const rawRoom = await getGroupRoom(hostDataDir, scopeId);
+    const room = rawRoom ? await bridge.enrichRoom(rawRoom) : null;
+    if (!room) {
+      throw new Error("Task handoff is only available for local Group Chat rooms.");
+    }
+
+    const { member: fromMember, name: fromName } = resolveTaskAssigneeDisplay(found.task, room);
+    const groups = resolveRoleGroups(room, found.board);
+    let nextRoleGroupId = found.task.roleGroupId ?? null;
+    if (roleGroupId !== undefined) {
+      if (roleGroupId === null || roleGroupId === "") {
+        nextRoleGroupId = null;
+      } else {
+        const resolvedGroup = resolveRoleGroupRef(groups, String(roleGroupId));
+        nextRoleGroupId = resolvedGroup ? resolvedGroup.id : String(roleGroupId).trim();
+      }
+    }
+
+    // Resolve target replacement member (explicit ID/name or best ranked fallback candidate)
+    let toMember = null;
+    let pickedCandidate = null;
+    if (typeof toMemberId === "string" && toMemberId.trim()) {
+      toMember = room.members.find((m) => m.memberId === toMemberId.trim() && m.status !== "removed") ?? null;
+      if (!toMember) throw new Error(`Target member not found or removed: ${toMemberId}`);
+    } else if (typeof toAssignee === "string" && toAssignee.trim()) {
+      toMember = resolveMemberRef(room, toAssignee.trim());
+      if (!toMember || toMember.status === "removed") {
+        throw new Error(`Target member not found or removed: ${toAssignee}`);
+      }
+    } else {
+      const taskForLookup = { ...found.task, roleGroupId: nextRoleGroupId };
+      const candidates = findFallbackCandidates(taskForLookup, room, found.board, { sameGroupOnly: false });
+      pickedCandidate = candidates[0] ?? null;
+      if (!pickedCandidate) {
+        throw new Error("No available replacement member found in this room.");
+      }
+      toMember = room.members.find((m) => m.memberId === pickedCandidate.memberId) ?? null;
+    }
+
+    if (!toMember) throw new Error("No available replacement member found in this room.");
+    if (fromMember && toMember.memberId === fromMember.memberId && !force) {
+      throw new Error(`Task #${found.task.shortId} is already assigned to ${toMember.displayName}.`);
+    }
+
+    const toAvail = evaluateMemberAvailability(toMember, found.board);
+    if (!toAvail.available && !force) {
+      throw new Error(
+        `Target member ${toMember.displayName} is currently unavailable (${toAvail.unavailableReason}). Choose another healthy member or restore availability first.`,
+      );
+    }
+
+    // Guard against split-brain edits: cancel active background run before reassigning
+    const wasBackgroundTask = Boolean(found.task.background);
+    let stoppedBackground = false;
+    if (isBackgroundActive(found.task)) {
+      const cancelRes = await delegator.cancel({ scopeId, task: found.task.id, actor });
+      stoppedBackground = Boolean(cancelRes?.cancelled);
+    }
+
+    // Re-read task after optional background cancellation
+    const latest = await store.getTask(scopeId, found.task.id);
+    if (!latest) throw new Error(`Task not found: ${String(taskSelector)}`);
+
+    // Derive effective reason if caller didn't supply one
+    const need = evaluateTaskHandoffNeed(latest.task, room, latest.board);
+    const effectiveReason =
+      typeof reason === "string" && reason.trim()
+        ? reason.trim()
+        : need?.reason || "manual";
+    const cleanNote = typeof note === "string" && note.trim() ? note.trim() : null;
+
+    const packet = buildHandoffPacket({
+      task: latest.task,
+      room,
+      fromMember,
+      fromName,
+      toMember,
+      reason: effectiveReason,
+      note: cleanNote,
+      locale: effectiveLocale,
+    });
+
+    const normalizedAction =
+      action === "queue"
+        ? "queue"
+        : action === "background" || (action === "wake" && settings.backgroundDelegation && wasBackgroundTask)
+          ? "background"
+          : "wake";
+
+    const nowIso = new Date().toISOString();
+    const resolvedGroupId = nextRoleGroupId || pickedCandidate?.groupId || null;
+    const isZh = String(effectiveLocale).toLowerCase().startsWith("zh");
+    const handoffProgressPrefix = isZh
+      ? `已由 ${fromName || "原负责人"} 移交至 ${formatMemberLabel(toMember)}`
+      : `Handed off from ${fromName || "previous owner"} to ${formatMemberLabel(toMember)}`;
+    const nextProgressNote = cleanNote
+      ? `${handoffProgressPrefix}：${cleanNote}`.slice(0, 500)
+      : latest.task.progressNote || handoffProgressPrefix;
+
+    const updated = await store.updateTask(scopeId, latest.task.id, {
+      status: "todo",
+      needsHuman: false,
+      assignee: formatMemberLabel(toMember),
+      assigneeMemberId: toMember.memberId,
+      roleGroupId: resolvedGroupId,
+      progressNote: nextProgressNote,
+      dispatchState: normalizedAction === "queue" && settings.autoDispatchOnIdle ? "queued" : "none",
+      queueReason:
+        normalizedAction === "queue" && settings.autoDispatchOnIdle ? "handoff_queued" : null,
+      dispatchMessage: packet.text.slice(0, 500),
+      resetAutoFailover: true,
+      handoffEntry: {
+        at: nowIso,
+        fromMemberId: fromMember?.memberId ?? latest.task.assigneeMemberId ?? null,
+        fromName: fromName ?? null,
+        toMemberId: toMember.memberId,
+        toName: formatMemberLabel(toMember),
+        reason: effectiveReason,
+        note: cleanNote,
+        actor,
+        mode: normalizedAction,
+        fromCwd: packet.fromCwd,
+        toCwd: packet.toCwd,
+        auto: false,
+      },
+      actor,
+    });
+
+    let finalBoard = updated.board;
+    let finalTask = updated.task;
+    let wakeResult = {
+      mode: normalizedAction,
+      sent: false,
+      queued: normalizedAction === "queue" && settings.autoDispatchOnIdle,
+      backgroundStarted: false,
+      blockedByLocalCli: false,
+      seq: null,
+      handoffPrompt: `${formatMemberMentionLink(toMember)} ${packet.text}`,
+    };
+
+    if (normalizedAction === "background" && settings.backgroundDelegation) {
+      const started = await delegator.start({
+        scopeId,
+        tasks: [finalTask.id],
+        readOnly: latest.task.background?.readOnly === true,
+        message: cleanNote || packet.text,
+        actor,
+      });
+      finalBoard = started.board;
+      finalTask = started.tasks[0] ?? finalTask;
+      wakeResult.backgroundStarted = true;
+      wakeResult.queued = true;
+    } else if (normalizedAction === "wake") {
+      const chatContent = `${formatMemberMentionLink(toMember)} ${packet.text}`;
+      try {
+        const posted = await bridge.postGroupMessage({
+          roomId: room.roomId,
+          content: chatContent,
+          targetMemberIds: [toMember.memberId],
+          replyToSeq: finalTask.sourceMessageSeq ?? undefined,
+          notice: false,
+        });
+        const seq = posted?.message?.seq ?? null;
+        const recorded = await store.updateTask(scopeId, finalTask.id, {
+          dispatchState: "dispatched",
+          recordDispatch: true,
+          dispatchMessageSeq: seq ?? undefined,
+          actor,
+        });
+        finalBoard = recorded.board;
+        finalTask = recorded.task;
+        wakeResult.sent = true;
+        wakeResult.seq = seq;
+      } catch (error) {
+        if (error?.code === "LOCAL_CLI_GROUP_POST_FORBIDDEN") {
+          wakeResult.blockedByLocalCli = true;
+          wakeResult.error = error.message;
+        } else {
+          wakeResult.error = error instanceof Error ? error.message : String(error);
+        }
+      }
+    }
+
+    if (settings.autoDispatchOnIdle) {
+      void dispatcher.syncWatcher().catch(() => undefined);
+    }
+
+    const collab = buildBoardCollaborationMeta(room, finalBoard);
+    return {
+      scopeId,
+      room,
+      board: finalBoard,
+      task: finalTask,
+      fromMemberId: fromMember?.memberId ?? null,
+      fromName,
+      toMemberId: toMember.memberId,
+      toName: formatMemberLabel(toMember),
+      reason: effectiveReason,
+      stoppedBackground,
+      packet,
+      wake: wakeResult,
+      ...collab,
+    };
+  }
+
+  /**
+   * Mark a member as unavailable on this board and optionally hand off all their open tasks
+   * to the best available fallback members in their role group(s) (or an explicit target member).
+   */
+  async function drainMember({
+    scopeId,
+    memberId,
+    reason = null,
+    note = null,
+    action = "wake",
+    targetMemberId = null,
+    actor = "human",
+    locale = undefined,
+  }) {
+    const rawRoom = await getGroupRoom(hostDataDir, scopeId);
+    const room = rawRoom ? await bridge.enrichRoom(rawRoom) : null;
+    if (!room) throw new Error("Member drain is only available for local Group Chat rooms.");
+    const member = room.members.find((m) => m.memberId === memberId) ?? null;
+    if (!member) throw new Error(`Member not found in room: ${memberId}`);
+
+    await store.setMemberAvailability(scopeId, memberId, {
+      available: false,
+      reason: reason || "drained",
+      actor,
+    });
+
+    const boardBefore = await store.getBoard(scopeId);
+    const openTasks = listOpenTasksForMember(boardBefore, member, room);
+    const handedOff = [];
+    const skipped = [];
+
+    for (const task of openTasks) {
+      try {
+        const res = await handoffTask({
+          scopeId,
+          taskSelector: task.id,
+          toMemberId: targetMemberId || null,
+          reason: reason || "drain",
+          note,
+          action,
+          actor,
+          locale,
+        });
+        handedOff.push({
+          taskId: task.id,
+          shortId: task.shortId,
+          title: task.title,
+          toMemberId: res.toMemberId,
+          toName: res.toName,
+          sent: res.wake.sent,
+          backgroundStarted: res.wake.backgroundStarted,
+          blockedByLocalCli: res.wake.blockedByLocalCli,
+        });
+      } catch (error) {
+        skipped.push({
+          taskId: task.id,
+          shortId: task.shortId,
+          title: task.title,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+
+    const finalBoard = await store.getBoard(scopeId);
+    const collab = buildBoardCollaborationMeta(room, finalBoard);
+    return {
+      scopeId,
+      memberId,
+      memberName: formatMemberLabel(member),
+      board: finalBoard,
+      room,
+      handedOff,
+      skipped,
+      ...collab,
+    };
+  }
+
   const mcp = new McpTaskServer({
     store,
     hostDataDir,
     bridge,
     dispatcher,
     delegator,
+    handoffTask,
     isAutoCollabEnabled: () => settings.autoDispatchOnIdle === true,
   });
 
@@ -465,6 +804,7 @@ export async function activate(ctx) {
         defaultAssignLeader: settings.defaultAssignLeader,
         autoDispatchOnIdle: settings.autoDispatchOnIdle,
         backgroundDelegation: settings.backgroundDelegation,
+        autoFailoverOnUnavailable: settings.autoFailoverOnUnavailable,
       },
       mcp: mcp.getStatus(),
       tools: getMcpToolDefinitions(settings.autoDispatchOnIdle, settings.backgroundDelegation).map((t) => ({
@@ -562,6 +902,7 @@ export async function activate(ctx) {
     }
 
     const board = await store.getBoard(scopeId);
+    const collab = buildBoardCollaborationMeta(room, board);
     const [sourceMessages, memoryInfo] = await Promise.all([
       loadSourceMessagesMap(room, board.tasks),
       room ? readGroupMemoryInfo(hostDataDir, room.roomId, room) : Promise.resolve(null),
@@ -574,6 +915,7 @@ export async function activate(ctx) {
       room,
       member,
       board,
+      ...collab,
       counts: summarizeBoardCounts(board.tasks),
       brief: formatBoardMarkdownBrief(board, room),
       compactBrief: formatBoardMarkdownBrief(board, room, { compact: true }),
@@ -596,6 +938,7 @@ export async function activate(ctx) {
       defaultAssignLeader: settings.defaultAssignLeader,
       autoDispatchOnIdle: settings.autoDispatchOnIdle,
       backgroundDelegation: settings.backgroundDelegation,
+      autoFailoverOnUnavailable: settings.autoFailoverOnUnavailable,
       hasHostClientToken: Boolean(settings.hostClientToken),
       stdioBridgePath,
     });
@@ -608,11 +951,13 @@ export async function activate(ctx) {
     const rawRoom = await getGroupRoom(hostDataDir, scopeId);
     const room = await bridge.enrichRoom(rawRoom);
     const board = await store.getBoard(scopeId);
+    const collab = buildBoardCollaborationMeta(room, board);
     const sourceMessages = await loadSourceMessagesMap(room, board.tasks);
     return toJsonSafe({
       scopeId,
       room,
       board,
+      ...collab,
       counts: summarizeBoardCounts(board.tasks),
       brief: formatBoardMarkdownBrief(board, room),
       sourceMessages,
@@ -634,6 +979,7 @@ export async function activate(ctx) {
     const roomById = new Map(rooms.map((r) => [r.roomId, r]));
     const allBoards = await store.listAllBoards();
     const needsHumanTasks = [];
+    const needsReassignTasks = [];
     const activeTasks = [];
     const queuedTasks = [];
 
@@ -648,6 +994,7 @@ export async function activate(ctx) {
             : room && task.assignee
               ? resolveMemberRef(room, task.assignee)
               : null;
+        const handoffNeed = room ? evaluateTaskHandoffNeed(task, room, board) : null;
         const enriched = {
           ...task,
           scopeId: board.scopeId,
@@ -659,8 +1006,12 @@ export async function activate(ctx) {
           assigneeRuntimeState: member?.runtimeState ?? "idle",
           assigneeStatus: member?.status ?? null,
           assigneeThreadId: member?.threadId ?? null,
+          handoffNeed,
         };
         if (task.needsHuman) needsHumanTasks.push(enriched);
+        if (handoffNeed && handoffNeed.reason !== "role_group_unassigned") {
+          needsReassignTasks.push(enriched);
+        }
         if (task.status === "in_progress" || task.status === "blocked") {
           activeTasks.push(enriched);
         }
@@ -674,6 +1025,7 @@ export async function activate(ctx) {
     }
 
     needsHumanTasks.sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0));
+    needsReassignTasks.sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0));
     activeTasks.sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0));
     queuedTasks.sort((a, b) => {
       const qa = a.dispatchState === "queued" ? 0 : 1;
@@ -685,6 +1037,7 @@ export async function activate(ctx) {
     return toJsonSafe({
       rooms,
       needsHumanTasks,
+      needsReassignTasks,
       activeTasks,
       queuedTasks,
       mcp: mcp.getStatus(),
@@ -700,6 +1053,7 @@ export async function activate(ctx) {
         defaultAssignLeader: settings.defaultAssignLeader,
         autoDispatchOnIdle: settings.autoDispatchOnIdle,
         backgroundDelegation: settings.backgroundDelegation,
+        autoFailoverOnUnavailable: settings.autoFailoverOnUnavailable,
       },
       stdioBridgePath,
       tools: getMcpToolDefinitions(settings.autoDispatchOnIdle, settings.backgroundDelegation).map((t) => ({
@@ -717,8 +1071,30 @@ export async function activate(ctx) {
       lastUiLocale = params.locale.trim();
     }
     const room = await bridge.enrichRoom(await getGroupRoom(hostDataDir, scopeId));
-    const resolvedMember =
+    const currentBoard = await store.getBoard(scopeId);
+    const groups = resolveRoleGroups(room, currentBoard);
+    const rawGroupRef =
+      typeof params.roleGroupId === "string" && params.roleGroupId.trim()
+        ? params.roleGroupId.trim()
+        : null;
+    const resolvedGroup = rawGroupRef ? resolveRoleGroupRef(groups, rawGroupRef) : null;
+    const effectiveRoleGroupId = resolvedGroup ? resolvedGroup.id : rawGroupRef;
+
+    let resolvedMember =
       typeof params.assignee === "string" ? resolveMemberRef(room, params.assignee) : null;
+    // If user assigned to a role group without picking a concrete member, pick the best available group member
+    if (!resolvedMember && !params.assignee && resolvedGroup && room) {
+      const groupCandidates = findFallbackCandidates(
+        { roleGroupId: resolvedGroup.id, handoffHistory: [] },
+        room,
+        currentBoard,
+        { sameGroupOnly: true },
+      );
+      if (groupCandidates[0]) {
+        resolvedMember =
+          room.members.find((m) => m.memberId === groupCandidates[0].memberId) ?? null;
+      }
+    }
     const assignee = resolvedMember
       ? formatMemberLabel(resolvedMember)
       : typeof params.assignee === "string" && stripLeadingAt(params.assignee)
@@ -732,6 +1108,7 @@ export async function activate(ctx) {
       blockedBy: params.blockedBy,
       assignee,
       assigneeMemberId: resolvedMember?.memberId ?? null,
+      roleGroupId: effectiveRoleGroupId,
       actor,
       needsHuman: params.needsHuman === true,
       progressNote: params.progressNote,
@@ -793,11 +1170,13 @@ export async function activate(ctx) {
       };
     }
     const sourceMessages = await loadSourceMessagesMap(room, board.tasks);
+    const collab = buildBoardCollaborationMeta(room, board);
     return toJsonSafe({
       scopeId,
       board,
       task,
       dispatch: dispatchResult,
+      ...collab,
       counts: summarizeBoardCounts(board.tasks),
       brief: formatBoardMarkdownBrief(board, room),
       sourceMessages,
@@ -833,14 +1212,141 @@ export async function activate(ctx) {
       }
     }
     const sourceMessages = await loadSourceMessagesMap(room, board.tasks);
+    const collab = buildBoardCollaborationMeta(room, board);
     return toJsonSafe({
       scopeId,
       board,
       task,
       changed,
       newlyUnblocked,
+      ...collab,
       counts: summarizeBoardCounts(board.tasks),
       brief: formatBoardMarkdownBrief(board, room),
+      sourceMessages,
+    });
+  });
+
+  /** Save (create/update) a custom ordered Role Group on this room's task board. */
+  registerHandler("roleGroups.save", async (rawParams) => {
+    const params = rawParams && typeof rawParams === "object" ? rawParams : {};
+    const scopeId = typeof params.scopeId === "string" ? params.scopeId.trim() : "";
+    if (!scopeId) throw new Error("scopeId is required");
+    const groupInput = params.group && typeof params.group === "object" ? params.group : params;
+    const { board, group } = await store.saveRoleGroup(scopeId, groupInput);
+    const room = await bridge.enrichRoom(await getGroupRoom(hostDataDir, scopeId));
+    const collab = buildBoardCollaborationMeta(room, board);
+    return toJsonSafe({
+      scopeId,
+      board,
+      group,
+      ...collab,
+    });
+  });
+
+  /** Delete a custom Role Group from this room's task board. */
+  registerHandler("roleGroups.delete", async (rawParams) => {
+    const params = rawParams && typeof rawParams === "object" ? rawParams : {};
+    const scopeId = typeof params.scopeId === "string" ? params.scopeId.trim() : "";
+    if (!scopeId) throw new Error("scopeId is required");
+    const { board, deleted } = await store.deleteRoleGroup(scopeId, params.groupId ?? params.id);
+    const room = await bridge.enrichRoom(await getGroupRoom(hostDataDir, scopeId));
+    const collab = buildBoardCollaborationMeta(room, board);
+    return toJsonSafe({
+      scopeId,
+      board,
+      deleted,
+      ...collab,
+    });
+  });
+
+  /** Mark a member as unavailable/paused on this board or restore them to available. */
+  registerHandler("member.setAvailability", async (rawParams) => {
+    const params = rawParams && typeof rawParams === "object" ? rawParams : {};
+    const scopeId = typeof params.scopeId === "string" ? params.scopeId.trim() : "";
+    if (!scopeId) throw new Error("scopeId is required");
+    const memberId = typeof params.memberId === "string" ? params.memberId.trim() : "";
+    if (!memberId) throw new Error("memberId is required");
+    const { board, changed, availability } = await store.setMemberAvailability(scopeId, memberId, {
+      available: params.available !== false,
+      reason: typeof params.reason === "string" ? params.reason : null,
+      actor: typeof params.actor === "string" ? params.actor : "human",
+    });
+    const room = await bridge.enrichRoom(await getGroupRoom(hostDataDir, scopeId));
+    const collab = buildBoardCollaborationMeta(room, board);
+    if (changed && settings.autoDispatchOnIdle) {
+      void dispatcher.sweepOnce().catch(() => undefined);
+    }
+    const memberObj = room?.members?.find((m) => m.memberId === memberId) ?? null;
+    const affectedOpenTasks = memberObj ? listOpenTasksForMember(board, memberObj, room).length : 0;
+    return toJsonSafe({
+      scopeId,
+      memberId,
+      changed,
+      availability,
+      affectedOpenTasks,
+      board,
+      ...collab,
+    });
+  });
+
+  /** Mark a member unavailable and batch hand off all their open tasks to fallback roles. */
+  registerHandler("member.drain", async (rawParams) => {
+    const params = rawParams && typeof rawParams === "object" ? rawParams : {};
+    const scopeId = typeof params.scopeId === "string" ? params.scopeId.trim() : "";
+    if (!scopeId) throw new Error("scopeId is required");
+    const memberId = typeof params.memberId === "string" ? params.memberId.trim() : "";
+    if (!memberId) throw new Error("memberId is required");
+    if (typeof params.locale === "string" && params.locale.trim()) {
+      lastUiLocale = params.locale.trim();
+    }
+    const res = await drainMember({
+      scopeId,
+      memberId,
+      reason: typeof params.reason === "string" ? params.reason : null,
+      note: typeof params.note === "string" ? params.note : null,
+      action: params.action === "queue" ? "queue" : "wake",
+      targetMemberId: typeof params.targetMemberId === "string" ? params.targetMemberId : null,
+      actor: typeof params.actor === "string" && params.actor.trim() ? params.actor.trim() : "human",
+      locale: params.locale,
+    });
+    const sourceMessages = await loadSourceMessagesMap(res.room, res.board.tasks);
+    return toJsonSafe({
+      ...res,
+      counts: summarizeBoardCounts(res.board.tasks),
+      brief: formatBoardMarkdownBrief(res.board, res.room),
+      sourceMessages,
+    });
+  });
+
+  /** Structured handoff of a single task to a fallback or explicitly selected member. */
+  registerHandler("task.handoff", async (rawParams) => {
+    const params = rawParams && typeof rawParams === "object" ? rawParams : {};
+    const scopeId = typeof params.scopeId === "string" ? params.scopeId.trim() : "";
+    if (!scopeId) throw new Error("scopeId is required");
+    if (typeof params.locale === "string" && params.locale.trim()) {
+      lastUiLocale = params.locale.trim();
+    }
+    const res = await handoffTask({
+      scopeId,
+      taskSelector: params.taskId ?? params.task,
+      toMemberId: typeof params.toMemberId === "string" ? params.toMemberId : null,
+      toAssignee: typeof params.toAssignee === "string" ? params.toAssignee : null,
+      roleGroupId: params.roleGroupId,
+      reason: typeof params.reason === "string" ? params.reason : null,
+      note: typeof params.note === "string" ? params.note : null,
+      action:
+        params.action === "queue" || params.action === "background"
+          ? params.action
+          : "wake",
+      force: params.force === true,
+      actor: typeof params.actor === "string" && params.actor.trim() ? params.actor.trim() : "human",
+      locale: params.locale,
+    });
+    const sourceMessages = await loadSourceMessagesMap(res.room, res.board.tasks);
+    return toJsonSafe({
+      ...res,
+      counts: summarizeBoardCounts(res.board.tasks),
+      brief: formatBoardMarkdownBrief(res.board, res.room),
       sourceMessages,
     });
   });
@@ -1284,6 +1790,7 @@ export async function activate(ctx) {
         defaultAssignLeader: settings.defaultAssignLeader,
         autoDispatchOnIdle: settings.autoDispatchOnIdle,
         backgroundDelegation: settings.backgroundDelegation,
+        autoFailoverOnUnavailable: settings.autoFailoverOnUnavailable,
       },
       dispatcher: dispatcher.getStatus(),
       delegator: delegator.getStatus(),

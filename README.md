@@ -1,6 +1,6 @@
 # Group Task Board (MCP) — CodexHost 群聊任务协同看板插件
 
-面向 [CodexHost](https://github.com/BytePioneer-AI/codex-host) 多 Agent 群聊（兼容 v0.37 至最新 v0.65+，含轻量协作模式 `lightweightMode` 与定向收信 `recipientMemberIds`、领队模式、原生子智能体运行态、交互式问答回执、共享群记忆、私聊密语可见性隔离、无项目工作区、成员独立 Worktree、会话重置/重绑、实时群聊推送、Slim `<codexhost_group>` 信封与右侧工作区栏）的独立统一 Host 扩展（`manifestVersion: 2`，支持 **Codex Desktop** 与 **CH Web**），零第三方依赖、零侵入主干代码。
+面向 [CodexHost](https://github.com/BytePioneer-AI/codex-host) 多 Agent 群聊（兼容 v0.37 至最新 v0.70+，含角色组与不可用替补交接干预、持久化成员回复故障态、轻量协作模式 `lightweightMode` 与定向收信 `recipientMemberIds`、领队模式、原生子智能体运行态、交互式问答回执、共享群记忆、私聊密语可见性隔离、无项目工作区、成员独立 Worktree、会话重置/重绑、实时群聊推送、Slim `<codexhost_group>` 信封与右侧工作区栏）的独立统一 Host 扩展（`manifestVersion: 2`，支持 **Codex Desktop** 与 **CH Web**），零第三方依赖、零侵入主干代码。
 
 将多 Agent 群聊中的**过程流（消息时间线）**与**执行状态面（共享任务看板）**彻底解耦——显著降低人类审阅的信息密度占用，并通过标准本地 **MCP Server** 与官方本机群聊接口让人类和所有群成员 Agent 实时共享任务归属、串行依赖、阻塞卡点与交付产物。
 
@@ -9,6 +9,21 @@
 | 群聊右侧工作区栏原地任务看板 | 任务详情与 Markdown 预览 / 关联产物 | 跨端多群指挥台与 MCP 一键接入 |
 | --- | --- | --- |
 | ![群聊右侧栏任务看板](assets/screenshot-sidebar.png) | ![任务详情与产物](assets/screenshot-detail.png) | ![跨群指挥台与 MCP 接入](assets/screenshot-page.png) |
+
+## v1.11.0 角色组、成员不可用干预与结构化接力交接
+
+为多 Agent 群聊提供插件内完整的故障恢复与协作接力机制（零改动 CodexHost 本体），避免任务分配给某个成员后因配额耗尽、限流、连续回复失败或移出/禁言导致任务卡死：
+
+- **有序自定义角色组 + 隐式同 `roleSlug` 自动替补池**：按群聊独立维护主力 → 替补顺位的自定义角色组，同时自动识别同 `roleSlug`（≥2 名成员）作为零配置替补池；新建/编辑任务可绑定角色组，未指定具体成员时自动选组内最健康成员。
+- **成员可用性干预与一键批量排空**：综合 CodexHost 原生状态（`removed`、`muted`、`v0.70` `replyFailure >= 2`、`isRemote`）与看板内手动标记「暂不可用 / 恢复可用」；支持「停用并批量转交（`member.drain`）」将故障成员名下未完成任务批量移交给替补角色。
+- **结构化接力交接与交接轨迹**：跨群指挥台新增「待交接干预」队列，群看板顶部浮出待交接横幅与卡片「需交接 / 转交替补」入口；交接单自动附带前任进展、失败报错、已有产物、跨工作区（`cwd`）核对提醒与补充说明，转交前自动取消原活跃后台运行防双写，支持「转交并立即唤醒 / 后台续跑」与「仅改派置回待办」，遇 `v0.65+` `local-cli` 发群受限时保留改派并提供一键复制交接消息；详情页完整保留交接轨迹。
+- **可选自动故障转移（`autoFailoverOnUnavailable`，默认关闭）**：在开启「自动派发协作」或「后台委派」时可选开启，严格限定在同角色组内健康替补间自动切换（单任务最多 2 次，超限自动标 `blocked` + `needsHuman` 防死循环），后台失败切换时自动将交接上下文注入新会话 Prompt。
+- **MCP 协议零工具膨胀**：保持 8/9/10 工具总数不变，`group_room_context` 透出角色组与待交接清单，`group_task_create` 支持 `roleGroup`，`group_task_update` 支持 `handoff: true` 执行安全交接，`group_task_get` 透出 `handoffHistory`。
+
+## v1.10.0 CodexHost v0.70.0 适配
+
+- 解析 CodexHost v0.70.0 持久化成员回复故障态（`replyFailure`），自动派发与候选推荐优先选择健康成员。
+- 适配 Desktop 表面背景继承并精简清单摘要至 160 字以内。
 
 ## v1.9.0 后台委派正式发布 & CodexHost v0.65+ 轻量协作全面适配
 

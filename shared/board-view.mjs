@@ -311,6 +311,14 @@ export function mountTaskBoardView({
     defaultAssignLeader: true,
     autoDispatchOnIdle: false,
     backgroundDelegation: false,
+    autoFailoverOnUnavailable: false,
+    roleGroups: [],
+    memberAvailability: {},
+    handoffNeeds: {},
+    showRoleGroupsModal: false,
+    roleGroupDraft: null,
+    drainDraft: null,
+    handoffModal: null,
     filter: "all",
     query: "",
     memberFilterId: null,
@@ -319,6 +327,7 @@ export function mountTaskBoardView({
     createDraft: {
       title: "",
       assignee: null, // null means "use default (leader in Leader Mode)"
+      roleGroupId: "",
       priority: "normal",
       blockedByItems: [""],
       progressNote: "",
@@ -469,7 +478,12 @@ export function mountTaskBoardView({
   }
 
   function isUserEditing() {
-    if (state.artifactPreview !== null || state.showMoreMenu) {
+    if (
+      state.artifactPreview !== null ||
+      state.showMoreMenu ||
+      state.showRoleGroupsModal ||
+      state.handoffModal !== null
+    ) {
       return true;
     }
     const active = root.getRootNode?.()?.activeElement ?? document.activeElement;
@@ -580,6 +594,7 @@ export function mountTaskBoardView({
           ? payload.autoDispatchOnIdle
           : state.autoDispatchOnIdle;
       const incomingBackground = payload?.backgroundDelegation === true;
+      const incomingAutoFailover = payload?.autoFailoverOnUnavailable === true;
 
       if (silent && sameScope && incomingVersion < state.board.boardVersion) {
         return;
@@ -595,6 +610,7 @@ export function mountTaskBoardView({
         incomingDefaultLeader === state.defaultAssignLeader &&
         incomingAutoDispatch === state.autoDispatchOnIdle &&
         incomingBackground === state.backgroundDelegation &&
+        incomingAutoFailover === state.autoFailoverOnUnavailable &&
         payload?.mcp?.running === state.mcp.running &&
         payload?.mcp?.port === state.mcp.port
       ) {
@@ -634,6 +650,15 @@ export function mountTaskBoardView({
       state.room = payload.room ?? null;
       state.rooms = Array.isArray(payload.rooms) ? payload.rooms : [];
       state.board = payload.board ?? { scopeId: state.scopeId, boardVersion: 0, tasks: [] };
+      state.roleGroups = Array.isArray(payload.roleGroups) ? payload.roleGroups : [];
+      state.memberAvailability =
+        payload.memberAvailability && typeof payload.memberAvailability === "object"
+          ? payload.memberAvailability
+          : {};
+      state.handoffNeeds =
+        payload.handoffNeeds && typeof payload.handoffNeeds === "object"
+          ? payload.handoffNeeds
+          : {};
       state.counts = payload.counts ?? state.counts;
       state.brief = payload.brief ?? "";
       state.sourceMessages = payload.sourceMessages ?? {};
@@ -645,6 +670,7 @@ export function mountTaskBoardView({
       state.defaultAssignLeader = incomingDefaultLeader;
       state.autoDispatchOnIdle = incomingAutoDispatch;
       state.backgroundDelegation = incomingBackground;
+      state.autoFailoverOnUnavailable = incomingAutoFailover;
       if (!state.autoDispatchOnIdle && state.filter === "queued") {
         state.filter = "all";
       }
@@ -777,6 +803,9 @@ export function mountTaskBoardView({
       const wl = workloadMap.get(m.memberId);
       const tags = [];
       if (m.isLeader) tags.push(t("hud.leaderBadge"));
+      if (state.memberAvailability?.[m.memberId]?.manualUnavailable) {
+        tags.push(t("member.unavailableBadge"));
+      }
       if (m.status === "muted") tags.push(t("card.assigneeMuted"));
       if (m.runtimeState === "running") tags.push(t("hud.memberWorking"));
       else if (m.runtimeState === "waiting") tags.push(t("hud.memberWaiting"));
@@ -814,8 +843,119 @@ export function mountTaskBoardView({
     return opts.join("");
   }
 
+  function renderRoleGroupOptions(selectedGroupId = "") {
+    const groups = Array.isArray(state.roleGroups) ? state.roleGroups : [];
+    const opts = [`<option value="">${escapeHtml(t("roleGroup.selectNone"))}</option>`];
+    for (const g of groups) {
+      const tag = g.implicit ? ` [${t("roleGroup.implicitBadge")}]` : "";
+      const avail = ` (${t("roleGroup.availableCount", {
+        available: g.availableMemberIds?.length ?? 0,
+        total: g.activeMemberIds?.length ?? g.memberIds?.length ?? 0,
+      })})`;
+      opts.push(
+        `<option value="${escapeHtml(g.id)}"${selectedGroupId === g.id ? " selected" : ""}>${escapeHtml(
+          `${g.name}${tag}${avail}`,
+        )}</option>`,
+      );
+    }
+    return opts.join("");
+  }
+
+  function getRoleGroupLabel(groupId) {
+    if (!groupId) return "";
+    const found = (state.roleGroups ?? []).find((g) => g.id === groupId);
+    return found ? found.name : groupId;
+  }
+
+  function formatHandoffReasonText(reason) {
+    if (!reason) return t("handoff.reason.manual");
+    const key = `handoff.reason.${reason}`;
+    const translated = t(key);
+    return translated === key ? String(reason) : translated;
+  }
+
+  /** Rank available replacement candidates in the UI to mirror backend `findFallbackCandidates`. */
+  function buildHandoffCandidates(task) {
+    const members = activeMembers();
+    const currentMember = resolveMemberForTask(state.room, task);
+    const groups = Array.isArray(state.roleGroups) ? state.roleGroups : [];
+    const memberById = new Map(members.map((m) => [m.memberId, m]));
+    const collected = new Map();
+
+    const isAvailable = (m) => {
+      if (!m || m.status === "removed" || m.status === "muted" || m.isRemote) return false;
+      const av = state.memberAvailability?.[m.memberId];
+      if (av && av.available === false) return false;
+      if ((m.replyFailureCount ?? 0) >= 2) return false;
+      return true;
+    };
+
+    const addFromGroup = (group, source, tier) => {
+      if (!group) return;
+      (group.memberIds ?? []).forEach((mid, idx) => {
+        if (currentMember && mid === currentMember.memberId) return;
+        if (collected.has(mid)) return;
+        const m = memberById.get(mid);
+        if (!isAvailable(m)) return;
+        collected.set(mid, {
+          member: m,
+          source,
+          tier,
+          groupId: group.id,
+          groupName: group.name,
+          order: idx,
+          isIdle: (m.runtimeState ?? "idle") === "idle" && !m.hasPendingWake,
+        });
+      });
+    };
+
+    if (task.roleGroupId) {
+      const bound = groups.find((g) => g.id === task.roleGroupId);
+      if (bound) addFromGroup(bound, bound.implicit ? "implicit_role" : "role_group", 0);
+    }
+    if (currentMember) {
+      for (const g of groups) {
+        if (!g.implicit && (g.memberIds ?? []).includes(currentMember.memberId)) {
+          addFromGroup(g, "role_group", 1);
+        }
+      }
+      if (currentMember.roleSlug) {
+        const implicit = groups.find((g) => g.implicit && g.roleSlug === currentMember.roleSlug);
+        if (implicit) addFromGroup(implicit, "implicit_role", 2);
+      }
+    }
+    for (const m of members) {
+      if (currentMember && m.memberId === currentMember.memberId) continue;
+      if (collected.has(m.memberId) || !isAvailable(m)) continue;
+      collected.set(m.memberId, {
+        member: m,
+        source: "room_peer",
+        tier: 3,
+        groupId: null,
+        groupName: null,
+        order: 999,
+        isIdle: (m.runtimeState ?? "idle") === "idle" && !m.hasPendingWake,
+      });
+    }
+
+    return [...collected.values()].sort((a, b) => {
+      if (a.tier !== b.tier) return a.tier - b.tier;
+      const aDegraded = (a.member.replyFailureCount ?? 0) > 0 ? 1 : 0;
+      const bDegraded = (b.member.replyFailureCount ?? 0) > 0 ? 1 : 0;
+      if (aDegraded !== bDegraded) return aDegraded - bDegraded;
+      if (a.isIdle !== b.isIdle) return Number(b.isIdle) - Number(a.isIdle);
+      if (a.source === "role_group" && b.source === "role_group" && a.order !== b.order) {
+        return a.order - b.order;
+      }
+      if (a.member.isLeader !== b.member.isLeader) return Number(a.member.isLeader) - Number(b.member.isLeader);
+      return a.member.displayName.localeCompare(b.member.displayName);
+    });
+  }
+
   function renderCollabModeBar() {
     const isOn = state.autoDispatchOnIdle === true;
+    const bgOn = state.backgroundDelegation === true;
+    const failoverOn = state.autoFailoverOnUnavailable === true;
     const titleAttr = isOn ? t("hud.autoCollabTitleOn") : t("hud.autoCollabTitleOff");
     const offlineHint =
       isOn && state.mode === "group" && !state.bridge.available
@@ -825,9 +965,29 @@ export function mountTaskBoardView({
       state.mode === "group" && state.bridge.available && !state.bridge.hasNamedClientToken
         ? state.bridge.groupPostBlockedByLocalCli
           ? `<span class="gtb-collab-hint is-warn">${escapeHtml(t("hud.localCliPostBlockedHint"))}</span>`
-          : isOn || state.backgroundDelegation
+          : isOn || bgOn
             ? `<span class="gtb-collab-hint">${escapeHtml(t("hud.localCliPostNoticeHint"))}</span>`
             : ""
+        : "";
+    const failoverToggleHtml =
+      isOn || bgOn
+        ? `<button
+            type="button"
+            class="gtb-collab-toggle${failoverOn ? " is-on" : ""}"
+            data-gtb-toggle-auto-failover
+            role="switch"
+            aria-checked="${failoverOn ? "true" : "false"}"
+            title="${escapeHtml(t("failover.toggleTitle"))}"
+          >
+            <span class="gtb-collab-toggle-left">
+              <span class="gtb-collab-dot"></span>
+              <span class="gtb-collab-name">${escapeHtml(t("failover.label"))}</span>
+            </span>
+            <span class="gtb-collab-toggle-right">
+              <span class="gtb-collab-action">${escapeHtml(t(failoverOn ? "hud.autoCollabActionDisable" : "hud.autoCollabActionEnable"))}</span>
+              <span class="gtb-switch-track" aria-hidden="true"><span class="gtb-switch-thumb"></span></span>
+            </span>
+          </button>`
         : "";
     return `
       <div class="gtb-collab-bar${isOn ? " is-on" : ""}">
@@ -852,10 +1012,10 @@ export function mountTaskBoardView({
         ${offlineHint}
         <button
           type="button"
-          class="gtb-collab-toggle${state.backgroundDelegation ? " is-on" : ""}"
+          class="gtb-collab-toggle${bgOn ? " is-on" : ""}"
           data-gtb-toggle-background
           role="switch"
-          aria-checked="${state.backgroundDelegation ? "true" : "false"}"
+          aria-checked="${bgOn ? "true" : "false"}"
           title="${escapeHtml(t("bg.toggleTitle"))}"
         >
           <span class="gtb-collab-toggle-left">
@@ -863,11 +1023,12 @@ export function mountTaskBoardView({
             <span class="gtb-collab-name">${escapeHtml(t("bg.label"))}</span>
           </span>
           <span class="gtb-collab-toggle-right">
-            <span class="gtb-collab-action">${escapeHtml(t(state.backgroundDelegation ? "hud.autoCollabActionDisable" : "hud.autoCollabActionEnable"))}</span>
+            <span class="gtb-collab-action">${escapeHtml(t(bgOn ? "hud.autoCollabActionDisable" : "hud.autoCollabActionEnable"))}</span>
             <span class="gtb-switch-track" aria-hidden="true"><span class="gtb-switch-thumb"></span></span>
           </span>
         </button>
-        ${state.backgroundDelegation ? `<span class="gtb-collab-hint">${escapeHtml(t("bg.accessHint"))}</span>` : ""}
+        ${failoverToggleHtml}
+        ${bgOn ? `<span class="gtb-collab-hint">${escapeHtml(t("bg.accessHint"))}</span>` : ""}
         ${localCliPostHint}
       </div>
     `;
@@ -962,6 +1123,10 @@ export function mountTaskBoardView({
         ? `<button type="button" class="gtb-hud-action" data-gtb-open-room="${escapeHtml(room.roomId)}">${escapeHtml(t("hud.openRoomInHost"))}</button>`
         : "";
 
+    const roleGroupCount = Array.isArray(state.roleGroups) ? state.roleGroups.length : 0;
+    const unavailableCount = Object.values(state.memberAvailability ?? {}).filter((v) => v?.manualUnavailable).length;
+    const roleGroupBtn = `<button type="button" class="gtb-hud-action${unavailableCount > 0 ? " is-warn" : ""}" data-gtb-open-role-groups title="${escapeHtml(t("roleGroup.manageTitle"))}">${escapeHtml(t("roleGroup.manageBtn"))}${roleGroupCount > 0 ? ` (${roleGroupCount})` : ""}</button>`;
+
     const workloadMap = computeMemberWorkloadMap();
 
     const rosterHtml =
@@ -1004,8 +1169,14 @@ export function mountTaskBoardView({
                 const replyFailCount = Number(m.replyFailureCount) || 0;
                 const replyFailDesc =
                   replyFailCount > 0 ? t("hud.memberReplyFailure", { count: replyFailCount }) : "";
+                const availInfo = state.memberAvailability?.[m.memberId] ?? null;
+                const isManualUnavailable = availInfo?.manualUnavailable === true;
+                const unavailableDesc = isManualUnavailable
+                  ? `${t("member.unavailableBadge")}${availInfo.manualReason ? `: ${availInfo.manualReason}` : ""}`
+                  : "";
                 const extraDesc = [
                   statusDesc,
+                  unavailableDesc,
                   subDesc,
                   replyFailDesc,
                   m.hasPendingWake ? t("hud.memberWakeQueued") : "",
@@ -1018,12 +1189,13 @@ export function mountTaskBoardView({
                 const navBtn = onNavigateThread
                   ? `<span class="gtb-member-jump" data-gtb-open-thread="${escapeHtml(m.threadId)}" title="${escapeHtml(t("hud.openThread", { name: m.displayName }))}">↗</span>`
                   : "";
-                return `<button type="button" class="gtb-member-chip${state.memberFilterId === m.memberId ? " is-active" : ""}${m.status === "muted" ? " is-muted" : ""}${replyFailCount > 0 ? " has-reply-failure" : ""}${rtClass}" data-gtb-member-filter="${escapeHtml(m.memberId)}" aria-pressed="${state.memberFilterId === m.memberId ? "true" : "false"}" title="${escapeHtml(extraDesc)}">
+                return `<button type="button" class="gtb-member-chip${state.memberFilterId === m.memberId ? " is-active" : ""}${m.status === "muted" ? " is-muted" : ""}${isManualUnavailable ? " is-unavailable" : ""}${replyFailCount > 0 ? " has-reply-failure" : ""}${rtClass}" data-gtb-member-filter="${escapeHtml(m.memberId)}" aria-pressed="${state.memberFilterId === m.memberId ? "true" : "false"}" title="${escapeHtml(extraDesc)}">
                   <span class="gtb-member-dot" style="background:${escapeHtml(color)}"></span>
                   ${m.isLeader ? '<span class="gtb-leader-star">★</span>' : ""}
                   <span class="gtb-member-name">${escapeHtml(m.displayName)}</span>
                   ${m.runtimeState === "running" ? '<span class="gtb-rt-dot is-running"></span>' : ""}
                   ${m.runtimeState === "waiting" ? '<span class="gtb-rt-dot is-waiting"></span>' : ""}
+                  ${isManualUnavailable ? `<span class="gtb-unavail-badge" title="${escapeHtml(unavailableDesc)}">${escapeHtml(t("member.unavailableBadge"))}</span>` : ""}
                   ${replyFailCount > 0 ? `<span class="gtb-reply-fail-badge" title="${escapeHtml(replyFailDesc)}">!${replyFailCount}</span>` : ""}
                   ${subCount > 0 ? `<span class="gtb-subagent-badge" title="${escapeHtml(subDesc)}">+${subCount}</span>` : ""}
                   ${wl.open > 0 ? `<span class="gtb-pill-count">${wl.open}</span>` : ""}
@@ -1041,6 +1213,7 @@ export function mountTaskBoardView({
           ${lightweightPill}
           ${relayPill}
           ${queuedPill}
+          ${roleGroupBtn}
           ${memBtn}
           ${openRoomBtn}
         </div>
@@ -1049,10 +1222,281 @@ export function mountTaskBoardView({
     `;
   }
 
+  function renderRoleGroupsModal() {
+    if (!state.showRoleGroupsModal || state.mode !== "group" || !state.room) return "";
+    const members = activeMembers();
+    const memberById = new Map(members.map((m) => [m.memberId, m]));
+    const workloadMap = computeMemberWorkloadMap();
+    const customGroups = (state.roleGroups ?? []).filter((g) => !g.implicit);
+    const implicitGroups = (state.roleGroups ?? []).filter((g) => g.implicit);
+    const draft = state.roleGroupDraft;
+
+    const renderMemberChain = (group) => {
+      const items = (group.memberIds ?? [])
+        .map((mid, idx) => {
+          const m = memberById.get(mid);
+          if (!m) return "";
+          const avail = state.memberAvailability?.[mid];
+          const unavail = avail && avail.available === false;
+          return `<span class="gtb-rg-member-pill${unavail ? " is-unavail" : ""}">${idx + 1}. ${escapeHtml(m.displayName)}${unavail ? ` (${escapeHtml(t("member.unavailableBadge"))})` : ""}</span>`;
+        })
+        .filter(Boolean);
+      return items.length > 0 ? items.join('<span class="gtb-rg-arrow">→</span>') : `<span class="gtb-muted">-</span>`;
+    };
+
+    const draftFormHtml = draft
+      ? (() => {
+          const chosenIds = Array.isArray(draft.memberIds) ? draft.memberIds : [];
+          const remaining = members.filter((m) => !chosenIds.includes(m.memberId));
+          const chosenRows = chosenIds
+            .map((mid, idx) => {
+              const m = memberById.get(mid);
+              const name = m ? m.displayName : mid;
+              return `<div class="gtb-rg-draft-member">
+                <span class="gtb-rg-order">${idx + 1}</span>
+                <span class="gtb-rg-draft-name">${escapeHtml(name)}</span>
+                <div class="gtb-rg-draft-btns">
+                  <button type="button" class="gtb-btn-ghost" data-gtb-rg-move="${idx}:-1"${idx === 0 ? " disabled" : ""}>↑</button>
+                  <button type="button" class="gtb-btn-ghost" data-gtb-rg-move="${idx}:1"${idx === chosenIds.length - 1 ? " disabled" : ""}>↓</button>
+                  <button type="button" class="gtb-btn-ghost gtb-danger-text" data-gtb-rg-remove-member="${idx}">${escapeHtml(t("roleGroup.removeMember"))}</button>
+                </div>
+              </div>`;
+            })
+            .join("");
+          return `<form class="gtb-rg-form" data-gtb-rg-form>
+            <label class="gtb-field">
+              <span>${escapeHtml(t("roleGroup.nameLabel"))}</span>
+              <input type="text" class="gtb-input" data-gtb-rg-name value="${escapeHtml(draft.name ?? "")}" placeholder="${escapeHtml(t("roleGroup.namePlaceholder"))}" maxlength="60" required />
+            </label>
+            <div class="gtb-field">
+              <span>${escapeHtml(t("roleGroup.membersLabel"))}</span>
+              <div class="gtb-rg-draft-list">${chosenRows || `<span class="gtb-muted">-</span>`}</div>
+              ${
+                remaining.length > 0
+                  ? `<div class="gtb-rg-add-row">
+                      <select class="gtb-select" data-gtb-rg-add-select>
+                        <option value="">${escapeHtml(t("roleGroup.addMember"))}…</option>
+                        ${remaining.map((m) => `<option value="${escapeHtml(m.memberId)}">${escapeHtml(m.displayName)}</option>`).join("")}
+                      </select>
+                      <button type="button" class="gtb-btn-secondary" data-gtb-rg-add-btn>${escapeHtml(t("roleGroup.addMember"))}</button>
+                    </div>`
+                  : ""
+              }
+            </div>
+            <div class="gtb-rg-form-actions">
+              <button type="submit" class="gtb-btn-primary">${escapeHtml(t("roleGroup.save"))}</button>
+              <button type="button" class="gtb-btn-ghost" data-gtb-rg-cancel>${escapeHtml(t("roleGroup.cancel"))}</button>
+            </div>
+          </form>`;
+        })()
+      : "";
+
+    const drainDraft = state.drainDraft;
+    const memberAvailRows = members
+      .map((m) => {
+        const av = state.memberAvailability?.[m.memberId] ?? { available: true };
+        const wl = workloadMap.get(m.memberId) ?? { open: 0 };
+        const isManualUnavail = av.manualUnavailable === true;
+        const isDrainingThis = drainDraft?.memberId === m.memberId;
+        const statusTags = [];
+        if (m.isLeader) statusTags.push(t("hud.leaderBadge"));
+        if (isManualUnavail) {
+          statusTags.push(`${t("member.unavailableBadge")}${av.manualReason ? `: ${av.manualReason}` : ""}`);
+        } else if (m.status === "muted") {
+          statusTags.push(t("hud.memberMuted"));
+        } else if ((m.replyFailureCount ?? 0) > 0) {
+          statusTags.push(t("hud.memberReplyFailure", { count: m.replyFailureCount }));
+        }
+        return `<div class="gtb-avail-row${!av.available ? " is-unavail" : ""}">
+          <div class="gtb-avail-info">
+            <strong>${escapeHtml(m.displayName)}</strong>
+            ${statusTags.length > 0 ? `<span class="gtb-avail-tags">${escapeHtml(statusTags.join(" · "))}</span>` : ""}
+          </div>
+          <div class="gtb-avail-actions">
+            ${
+              isManualUnavail
+                ? `<button type="button" class="gtb-btn-secondary gtb-btn-sm" data-gtb-member-restore="${escapeHtml(m.memberId)}">${escapeHtml(t("member.restoreAvailable"))}</button>`
+                : `<button type="button" class="gtb-btn-ghost" data-gtb-member-pause="${escapeHtml(m.memberId)}">${escapeHtml(t("member.markUnavailable"))}</button>
+                   ${
+                     wl.open > 0
+                       ? `<button type="button" class="gtb-btn-ghost gtb-danger-text" data-gtb-member-drain-open="${escapeHtml(m.memberId)}">${escapeHtml(t("member.drainBtn", { count: wl.open }))}</button>`
+                       : ""
+                   }`
+            }
+          </div>
+          ${
+            isDrainingThis
+              ? `<form class="gtb-drain-inline" data-gtb-drain-form="${escapeHtml(m.memberId)}">
+                  <input type="text" class="gtb-input" data-gtb-drain-reason value="${escapeHtml(drainDraft.reason ?? "")}" placeholder="${escapeHtml(t("member.drainPromptReason"))}" maxlength="160" />
+                  <div class="gtb-drain-inline-btns">
+                    <button type="submit" class="gtb-btn-primary gtb-btn-sm" data-gtb-drain-action="wake">${escapeHtml(t("handoff.submitWake"))}</button>
+                    <button type="button" class="gtb-btn-secondary gtb-btn-sm" data-gtb-drain-queue="${escapeHtml(m.memberId)}">${escapeHtml(t("handoff.submitQueue"))}</button>
+                    <button type="button" class="gtb-btn-ghost gtb-btn-sm" data-gtb-drain-cancel>${escapeHtml(t("roleGroup.cancel"))}</button>
+                  </div>
+                </form>`
+              : ""
+          }
+        </div>`;
+      })
+      .join("");
+
+    return `
+      <div class="gtb-modal-backdrop" data-gtb-rg-backdrop>
+        <div class="gtb-modal-card" role="dialog" aria-modal="true" aria-label="${escapeHtml(t("roleGroup.panelTitle"))}">
+          <div class="gtb-modal-head">
+            <h3>${escapeHtml(t("roleGroup.panelTitle"))}</h3>
+            <button type="button" class="gtb-icon-btn" data-gtb-close-rg aria-label="${escapeHtml(t("roleGroup.close"))}">${CLOSE_ICON_SVG}</button>
+          </div>
+          <div class="gtb-modal-body">
+            <section class="gtb-modal-section">
+              <div class="gtb-modal-section-head">
+                <span>${escapeHtml(t("roleGroup.customSection"))}</span>
+                ${!draft ? `<button type="button" class="gtb-btn-secondary gtb-btn-sm" data-gtb-rg-new>${escapeHtml(t("roleGroup.newBtn"))}</button>` : ""}
+              </div>
+              ${draftFormHtml}
+              ${
+                customGroups.length === 0
+                  ? `<div class="gtb-muted">${escapeHtml(t("roleGroup.emptyCustom"))}</div>`
+                  : `<div class="gtb-rg-list">${customGroups
+                      .map(
+                        (g) => `<div class="gtb-rg-item">
+                          <div class="gtb-rg-item-head">
+                            <strong>${escapeHtml(g.name)}</strong>
+                            <span class="gtb-muted">${escapeHtml(
+                              t("roleGroup.availableCount", {
+                                available: g.availableMemberIds?.length ?? 0,
+                                total: g.activeMemberIds?.length ?? g.memberIds?.length ?? 0,
+                              }),
+                            )}</span>
+                            <div class="gtb-rg-item-actions">
+                              <button type="button" class="gtb-btn-ghost" data-gtb-rg-edit="${escapeHtml(g.id)}">${escapeHtml(t("roleGroup.edit"))}</button>
+                              <button type="button" class="gtb-btn-ghost gtb-danger-text" data-gtb-rg-delete="${escapeHtml(g.id)}">${escapeHtml(t("roleGroup.delete"))}</button>
+                            </div>
+                          </div>
+                          <div class="gtb-rg-chain">${renderMemberChain(g)}</div>
+                        </div>`,
+                      )
+                      .join("")}</div>`
+              }
+            </section>
+
+            ${
+              implicitGroups.length > 0
+                ? `<section class="gtb-modal-section">
+                    <div class="gtb-modal-section-head"><span>${escapeHtml(t("roleGroup.implicitSection"))}</span></div>
+                    <div class="gtb-rg-list">${implicitGroups
+                      .map(
+                        (g) => `<div class="gtb-rg-item is-implicit">
+                          <div class="gtb-rg-item-head">
+                            <strong>${escapeHtml(g.name)}</strong>
+                            <span class="gtb-rg-auto-badge">${escapeHtml(t("roleGroup.implicitBadge"))}</span>
+                            <span class="gtb-muted">${escapeHtml(
+                              t("roleGroup.availableCount", {
+                                available: g.availableMemberIds?.length ?? 0,
+                                total: g.activeMemberIds?.length ?? g.memberIds?.length ?? 0,
+                              }),
+                            )}</span>
+                          </div>
+                          <div class="gtb-rg-chain">${renderMemberChain(g)}</div>
+                        </div>`,
+                      )
+                      .join("")}</div>
+                  </section>`
+                : ""
+            }
+
+            <section class="gtb-modal-section">
+              <div class="gtb-modal-section-head"><span>${escapeHtml(t("member.availSection"))}</span></div>
+              <div class="gtb-avail-list">${memberAvailRows}</div>
+            </section>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderHandoffModal() {
+    const modal = state.handoffModal;
+    if (!modal || state.mode !== "group" || !state.room) return "";
+    const task = state.board.tasks.find((item) => item.id === modal.taskId) ?? null;
+    if (!task) return "";
+    const currentMember = resolveMemberForTask(state.room, task);
+    const currentOwnerLabel = currentMember?.displayName || stripAt(task.assignee) || t("new.unassigned");
+    const need = state.handoffNeeds?.[task.id] ?? null;
+    const candidates = buildHandoffCandidates(task);
+    const selectedId =
+      modal.toMemberId && candidates.some((c) => c.member.memberId === modal.toMemberId)
+        ? modal.toMemberId
+        : candidates[0]?.member.memberId ?? "";
+    const selectedCand = candidates.find((c) => c.member.memberId === selectedId) ?? null;
+    const fromCwd = currentMember?.cwd ?? state.room.defaultCwd ?? null;
+    const toCwd = selectedCand?.member?.cwd ?? state.room.defaultCwd ?? null;
+    const workspaceDiffers = Boolean(fromCwd && toCwd && fromCwd !== toCwd);
+
+    const candidateOptions = candidates
+      .map((c) => {
+        const srcTag =
+          c.source === "role_group"
+            ? t("handoff.sourceGroup", { group: c.groupName })
+            : c.source === "implicit_role"
+              ? t("handoff.sourceImplicit", { group: c.groupName })
+              : t("handoff.sourcePeer");
+        const stateTag = c.isIdle ? t("hud.memberIdle") : t("hud.memberWorking");
+        return `<option value="${escapeHtml(c.member.memberId)}"${c.member.memberId === selectedId ? " selected" : ""}>${escapeHtml(
+          `${c.member.displayName} [${srcTag} · ${stateTag}]`,
+        )}</option>`;
+      })
+      .join("");
+
+    return `
+      <div class="gtb-modal-backdrop" data-gtb-handoff-backdrop>
+        <div class="gtb-modal-card" role="dialog" aria-modal="true" aria-label="${escapeHtml(t("handoff.modalTitle", { shortId: task.shortId }))}">
+          <div class="gtb-modal-head">
+            <h3>${escapeHtml(t("handoff.modalTitle", { shortId: task.shortId }))}</h3>
+            <button type="button" class="gtb-icon-btn" data-gtb-close-handoff aria-label="${escapeHtml(t("roleGroup.close"))}">${CLOSE_ICON_SVG}</button>
+          </div>
+          <div class="gtb-modal-body">
+            <div class="gtb-handoff-meta">
+              <div><strong>#${task.shortId}</strong> ${escapeHtml(task.title)}</div>
+              <div class="gtb-muted">${escapeHtml(t("handoff.currentOwner"))}: ${escapeHtml(currentOwnerLabel)}${
+                need ? ` · ${escapeHtml(formatHandoffReasonText(need.reason))}` : ""
+              }</div>
+            </div>
+            ${
+              candidates.length === 0
+                ? `<div class="gtb-error">${escapeHtml(t("handoff.noCandidates"))}</div>`
+                : `<form class="gtb-handoff-form" data-gtb-handoff-form>
+                    <label class="gtb-field">
+                      <span>${escapeHtml(t("handoff.targetLabel"))}</span>
+                      <select class="gtb-select" data-gtb-handoff-target>${candidateOptions}</select>
+                    </label>
+                    ${workspaceDiffers ? `<div class="gtb-handoff-warn">${escapeHtml(t("handoff.workspaceDiffWarn"))}</div>` : ""}
+                    <label class="gtb-field">
+                      <span>${escapeHtml(t("handoff.noteLabel"))}</span>
+                      <textarea class="gtb-textarea" rows="3" data-gtb-handoff-note placeholder="${escapeHtml(t("handoff.notePlaceholder"))}" maxlength="600">${escapeHtml(modal.note ?? "")}</textarea>
+                    </label>
+                    <div class="gtb-handoff-actions">
+                      <button type="submit" class="gtb-btn-primary" data-gtb-handoff-submit="wake"${modal.busy ? " disabled" : ""}>${escapeHtml(t("handoff.submitWake"))}</button>
+                      ${
+                        state.backgroundDelegation
+                          ? `<button type="button" class="gtb-btn-secondary" data-gtb-handoff-submit="background"${modal.busy ? " disabled" : ""}>${escapeHtml(t("handoff.submitBackground"))}</button>`
+                          : ""
+                      }
+                      <button type="button" class="gtb-btn-ghost" data-gtb-handoff-submit="queue"${modal.busy ? " disabled" : ""}>${escapeHtml(t("handoff.submitQueue"))}</button>
+                    </div>
+                  </form>`
+            }
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   function resetCreateDraft() {
     state.createDraft = {
       title: "",
       assignee: null,
+      roleGroupId: "",
       priority: "normal",
       blockedByItems: [""],
       progressNote: "",
@@ -1080,6 +1524,7 @@ export function mountTaskBoardView({
       priority: task.priority ?? "normal",
       assignee: resolvedMember?.displayName ?? task.assignee ?? "",
       assigneeMemberId: resolvedMember?.memberId ?? task.assigneeMemberId ?? null,
+      roleGroupId: task.roleGroupId ?? "",
       needsHuman: task.needsHuman === true,
       progressNote: task.progressNote ?? "",
       detail: task.detail ?? "",
@@ -1092,6 +1537,8 @@ export function mountTaskBoardView({
     if (titleEl) state.createDraft.title = titleEl.value;
     const assigneeEl = root.querySelector("[data-gtb-create-assignee]");
     if (assigneeEl) state.createDraft.assignee = assigneeEl.value;
+    const rgEl = root.querySelector("[data-gtb-create-role-group]");
+    if (rgEl) state.createDraft.roleGroupId = rgEl.value;
     const priorityEl = root.querySelector("[data-gtb-create-priority]");
     if (priorityEl) state.createDraft.priority = priorityEl.value;
     const noteEl = root.querySelector("[data-gtb-create-note]");
@@ -1123,6 +1570,8 @@ export function mountTaskBoardView({
       state.detailDraft.assignee = matchedMember ? matchedMember.displayName : val;
       state.detailDraft.assigneeMemberId = matchedMember ? matchedMember.memberId : null;
     }
+    const rgEl = root.querySelector("[data-gtb-detail-role-group]");
+    if (rgEl) state.detailDraft.roleGroupId = rgEl.value;
     const needsEl = root.querySelector("[data-gtb-detail-needs-human]");
     if (needsEl) state.detailDraft.needsHuman = needsEl.checked === true;
     const noteEl = root.querySelector("[data-gtb-detail-note]");
@@ -1681,6 +2130,18 @@ export function mountTaskBoardView({
             </label>
           </div>
 
+          ${
+            state.mode === "group" && state.room
+              ? `<label class="gtb-field">
+                  <div class="gtb-field-head">
+                    <span>${escapeHtml(t("roleGroup.selectLabel"))}</span>
+                    <button type="button" class="gtb-inline-link" data-gtb-open-role-groups>${escapeHtml(t("roleGroup.manageBtn"))}</button>
+                  </div>
+                  <select class="gtb-select" data-gtb-detail-role-group>${renderRoleGroupOptions(draft.roleGroupId || "")}</select>
+                </label>`
+              : ""
+          }
+
           <div class="gtb-field">
             <span>${escapeHtml(t("detail.blockedByLabel"))}</span>
             ${renderBlockedByEditor({ target: "detail", items: draft.blockedByItems, excludeShortId: task.shortId })}
@@ -1709,6 +2170,11 @@ export function mountTaskBoardView({
 
           <div class="gtb-detail-actions">
             <button type="submit" class="gtb-btn-primary" data-gtb-detail-save${draft.conflict || draft.saving ? " disabled" : ""}>${escapeHtml(t(draft.saving ? "detail.saving" : "detail.save"))}</button>
+            ${
+              !isDoneTask && state.mode === "group" && state.room
+                ? `<button type="button" class="gtb-btn-secondary${state.handoffNeeds?.[task.id] ? " is-handoff-urgent" : ""}" data-gtb-open-handoff="${escapeHtml(task.id)}">${escapeHtml(t("handoff.actionBtn"))}</button>`
+                : ""
+            }
             ${isDoneTask ? "" : renderBackgroundActions(task, assignedMember)}
             ${
               !isDoneTask && !isBackgroundActive(task)
@@ -1742,6 +2208,30 @@ export function mountTaskBoardView({
         </form>
 
         ${!isDoneTask ? artifactsBoxHtml : ""}
+
+        ${
+          Array.isArray(task.handoffHistory) && task.handoffHistory.length > 0
+            ? `<div class="gtb-handoff-history">
+                <div class="gtb-section-title">${escapeHtml(t("handoff.historyTitle"))} <span class="gtb-section-count">${task.handoffHistory.length}</span></div>
+                <ul class="gtb-handoff-history-list">
+                  ${task.handoffHistory
+                    .slice()
+                    .reverse()
+                    .map(
+                      (h) => `<li class="gtb-handoff-history-item">
+                        <div class="gtb-handoff-history-head">
+                          <strong>${escapeHtml(h.fromName || t("new.unassigned"))} → ${escapeHtml(h.toName || "-")}</strong>
+                          ${h.auto ? `<span class="gtb-rg-auto-badge">${escapeHtml(t("handoff.historyAutoTag"))}</span>` : ""}
+                          <span class="gtb-muted">${escapeHtml(formatRelativeTime(h.at, t))}</span>
+                        </div>
+                        <div class="gtb-muted">${escapeHtml(formatHandoffReasonText(h.reason))}${h.note ? ` · ${escapeHtml(h.note)}` : ""}</div>
+                      </li>`,
+                    )
+                    .join("")}
+                </ul>
+              </div>`
+            : ""
+        }
       </div>
     `;
   }
@@ -1806,6 +2296,11 @@ export function mountTaskBoardView({
     const isAssigneeBusy =
       assignedMember?.runtimeState === "running" || assignedMember?.runtimeState === "waiting";
     const isReassigning = state.reassigningTaskId === task.id;
+    const handoffNeed = !isDoneTask ? state.handoffNeeds?.[task.id] ?? null : null;
+    const roleGroupLabel = task.roleGroupId ? getRoleGroupLabel(task.roleGroupId) : "";
+    const isManualUnavailAssignee = Boolean(
+      assignedMember && state.memberAvailability?.[assignedMember.memberId]?.manualUnavailable,
+    );
     const artifacts = Array.isArray(task.artifacts) ? task.artifacts : [];
 
     const renderCardArtifactsStrip = () => {
@@ -1907,7 +2402,7 @@ export function mountTaskBoardView({
         : "";
 
     return `
-      <article class="gtb-card gtb-status-${escapeHtml(task.status)}${isActiveNeedsHuman ? " is-needs-human" : ""}${isQueued ? " is-queued" : ""}${task.priority === "high" && !isDoneTask ? " is-high-priority" : ""}${artifacts.length > 0 ? " has-artifacts" : ""}" data-gtb-task-id="${escapeHtml(task.id)}">
+      <article class="gtb-card gtb-status-${escapeHtml(task.status)}${isActiveNeedsHuman ? " is-needs-human" : ""}${handoffNeed ? " is-needs-handoff" : ""}${isQueued ? " is-queued" : ""}${task.priority === "high" && !isDoneTask ? " is-high-priority" : ""}${artifacts.length > 0 ? " has-artifacts" : ""}" data-gtb-task-id="${escapeHtml(task.id)}">
         <div class="gtb-card-top">
           <span class="gtb-short-id">#${task.shortId}</span>
           <span class="gtb-status-inline">
@@ -1916,6 +2411,11 @@ export function mountTaskBoardView({
               ${statusOptions}
             </select>
           </span>
+          ${
+            handoffNeed
+              ? `<button type="button" class="gtb-handoff-badge" data-gtb-open-handoff="${escapeHtml(task.id)}" title="${escapeHtml(formatHandoffReasonText(handoffNeed.reason))}">${escapeHtml(t("handoff.cardBadgeUnavailable"))}</button>`
+              : ""
+          }
           ${
             task.priority === "high" && !isDoneTask
               ? `<span class="gtb-prio-badge is-high"><span class="gtb-status-dot is-danger"></span>${escapeHtml(t("priority.high"))}</span>`
@@ -1955,7 +2455,13 @@ export function mountTaskBoardView({
             ${!isDoneTask && assignedMember?.runtimeState === "waiting" ? `<span class="gtb-rt-dot is-waiting" title="${escapeHtml(t("hud.memberWaiting"))}"></span>` : ""}
             ${assignedMember?.status === "muted" ? `<em class="gtb-warn-inline">(${escapeHtml(t("card.assigneeMuted"))})</em>` : ""}
             ${assignedMember?.status === "removed" ? `<em class="gtb-warn-inline">(${escapeHtml(t("card.assigneeRemoved"))})</em>` : ""}
+            ${isManualUnavailAssignee ? `<em class="gtb-warn-inline">(${escapeHtml(t("member.unavailableBadge"))})</em>` : ""}
           </span>
+          ${
+            roleGroupLabel
+              ? `<span class="gtb-meta-chip gtb-rg-chip" title="${escapeHtml(t("roleGroup.selectLabel"))}">${escapeHtml(roleGroupLabel)}</span>`
+              : ""
+          }
           ${
             !isDoneTask && assignedMember?.runtimeState === "waiting" && onNavigateThread
               ? `<button type="button" class="gtb-meta-chip gtb-waiting-jump" data-gtb-open-thread="${escapeHtml(assignedMember.threadId)}">${escapeHtml(t("queue.waitingApproveJump"))}</button>`
@@ -2012,7 +2518,8 @@ export function mountTaskBoardView({
           ${renderCardDispatchButtons()}
           ${
             !isDoneTask && state.mode === "group" && state.room
-              ? `<button type="button" class="gtb-btn-ghost" data-gtb-toggle-reassign="${escapeHtml(task.id)}">${escapeHtml(t("queue.actionReassign"))}</button>`
+              ? `<button type="button" class="gtb-btn-ghost${handoffNeed ? " gtb-handoff-cta" : ""}" data-gtb-open-handoff="${escapeHtml(task.id)}">${escapeHtml(t("handoff.actionBtn"))}</button>
+                 <button type="button" class="gtb-btn-ghost" data-gtb-toggle-reassign="${escapeHtml(task.id)}">${escapeHtml(t("queue.actionReassign"))}</button>`
               : ""
           }
           ${
@@ -2252,6 +2759,13 @@ export function mountTaskBoardView({
                       </select>
                     </div>
                     ${
+                      state.mode === "group" && state.room && (state.roleGroups?.length ?? 0) > 0
+                        ? `<div class="gtb-create-rg-row">
+                            <select class="gtb-select" data-gtb-create-role-group aria-label="${escapeHtml(t("roleGroup.selectLabel"))}">${renderRoleGroupOptions(state.createDraft.roleGroupId || "")}</select>
+                          </div>`
+                        : ""
+                    }
+                    ${
                       defaultLeader?.status === "muted"
                         ? `<div class="gtb-muted gtb-leader-muted-hint">${escapeHtml(t("new.leaderMutedHint"))}</div>`
                         : ""
@@ -2330,6 +2844,19 @@ export function mountTaskBoardView({
       controlsExpanded ? "header.collapseControls" : "header.expandControls",
     );
 
+    const handoffAlertItems = Object.values(state.handoffNeeds ?? {}).filter(
+      (item) => item && item.reason !== "role_group_unassigned",
+    );
+    const handoffAlertBanner =
+      state.mode === "group" && handoffAlertItems.length > 0 && !selectedTask && !state.artifactPreview
+        ? `<div class="gtb-handoff-alert" role="status">
+            <span class="gtb-status-dot is-danger"></span>
+            <span class="gtb-handoff-alert-text">${escapeHtml(t("handoff.alertBanner", { count: handoffAlertItems.length }))}</span>
+            <button type="button" class="gtb-btn-ghost gtb-handoff-cta" data-gtb-open-handoff="${escapeHtml(handoffAlertItems[0].taskId)}">${escapeHtml(t("handoff.actionBtn"))} #${handoffAlertItems[0].shortId}</button>
+            <button type="button" class="gtb-btn-ghost" data-gtb-open-role-groups>${escapeHtml(t("roleGroup.manageBtn"))}</button>
+          </div>`
+        : "";
+
     root.innerHTML = `
       <div class="gtb-shell${compact ? " is-compact" : ""}${controlsExpanded ? "" : " is-controls-collapsed"}">
         <header class="gtb-header">
@@ -2345,6 +2872,14 @@ export function mountTaskBoardView({
               ${
                 state.showMoreMenu
                   ? `<div class="gtb-more-menu" role="menu">
+                      ${
+                        state.mode === "group" && state.room
+                          ? `<button type="button" class="gtb-more-item" role="menuitem" data-gtb-open-role-groups>
+                              <span class="gtb-more-item-title">${escapeHtml(t("roleGroup.manageBtn"))}</span>
+                              <span class="gtb-more-item-desc">${escapeHtml(t("roleGroup.manageTitle"))}</span>
+                            </button>`
+                          : ""
+                      }
                       <button type="button" class="gtb-more-item" role="menuitem" data-gtb-copy-guide>
                         <span class="gtb-more-item-title">${escapeHtml(t("header.copyGuide"))}</span>
                         <span class="gtb-more-item-desc">${escapeHtml(t("header.copyGuideDesc"))}</span>
@@ -2422,9 +2957,14 @@ export function mountTaskBoardView({
           <button type="button" class="gtb-btn-ghost" data-gtb-refresh>${escapeHtml(t("banner.applyUpdate"))}</button>
         </div>
 
+        ${handoffAlertBanner}
+
         ${state.error ? `<div class="gtb-error" role="alert">${escapeHtml(state.error)}</div>` : ""}
 
         <div class="gtb-body">${bodyHtml}</div>
+
+        ${renderRoleGroupsModal()}
+        ${renderHandoffModal()}
 
         <div class="gtb-toast${state.toast && typeof state.toast === "object" && state.toast.actionLabel ? " has-action" : ""}" data-gtb-toast role="status" aria-live="polite"${state.toast ? "" : " hidden"}>${renderToastContent(state.toast)}</div>
       </div>
@@ -2464,7 +3004,14 @@ export function mountTaskBoardView({
     state.confirmDeleteTaskId = null;
     state.confirmClearDone = null;
     state.board = res.board;
-    state.counts = res.counts;
+    if (Array.isArray(res.roleGroups)) state.roleGroups = res.roleGroups;
+    if (res.memberAvailability && typeof res.memberAvailability === "object") {
+      state.memberAvailability = res.memberAvailability;
+    }
+    if (res.handoffNeeds && typeof res.handoffNeeds === "object") {
+      state.handoffNeeds = res.handoffNeeds;
+    }
+    if (res.counts) state.counts = res.counts;
     if (typeof res.brief === "string") state.brief = res.brief;
     if (res.sourceMessages && typeof res.sourceMessages === "object") {
       state.sourceMessages = res.sourceMessages;
@@ -2731,6 +3278,338 @@ export function mountTaskBoardView({
         state.detailDraft = null;
         state.detailDirty = false;
         render();
+      });
+    }
+
+    root.querySelector("[data-gtb-toggle-auto-failover]")?.addEventListener("click", async () => {
+      const nextVal = !state.autoFailoverOnUnavailable;
+      try {
+        const res = await invoke("settings.apply", { autoFailoverOnUnavailable: nextVal });
+        state.autoFailoverOnUnavailable = res?.settings?.autoFailoverOnUnavailable === true;
+        render();
+        showToast(t(state.autoFailoverOnUnavailable ? "failover.onToast" : "failover.offToast"));
+      } catch (error) {
+        state.error = t("error.action", {
+          message: error instanceof Error ? error.message : String(error),
+        });
+        render();
+      }
+    });
+
+    // Role Groups & Member Availability Intervention modal bindings
+    for (const btn of root.querySelectorAll("[data-gtb-open-role-groups]")) {
+      btn.addEventListener("click", () => {
+        state.showMoreMenu = false;
+        state.showRoleGroupsModal = true;
+        state.roleGroupDraft = null;
+        state.drainDraft = null;
+        render();
+      });
+    }
+    root.querySelector("[data-gtb-close-rg]")?.addEventListener("click", () => {
+      state.showRoleGroupsModal = false;
+      state.roleGroupDraft = null;
+      state.drainDraft = null;
+      render();
+    });
+    root.querySelector("[data-gtb-rg-backdrop]")?.addEventListener("click", (e) => {
+      if (e.target === e.currentTarget) {
+        state.showRoleGroupsModal = false;
+        state.roleGroupDraft = null;
+        state.drainDraft = null;
+        render();
+      }
+    });
+    root.querySelector("[data-gtb-rg-new]")?.addEventListener("click", () => {
+      state.roleGroupDraft = { id: "", name: "", memberIds: [] };
+      render();
+      root.querySelector("[data-gtb-rg-name]")?.focus();
+    });
+    for (const btn of root.querySelectorAll("[data-gtb-rg-edit]")) {
+      btn.addEventListener("click", () => {
+        const gid = btn.getAttribute("data-gtb-rg-edit");
+        const found = (state.roleGroups ?? []).find((g) => g.id === gid && !g.implicit);
+        if (!found) return;
+        state.roleGroupDraft = {
+          id: found.id,
+          name: found.name,
+          memberIds: [...(found.memberIds ?? [])],
+        };
+        render();
+        root.querySelector("[data-gtb-rg-name]")?.focus();
+      });
+    }
+    root.querySelector("[data-gtb-rg-cancel]")?.addEventListener("click", () => {
+      state.roleGroupDraft = null;
+      render();
+    });
+    root.querySelector("[data-gtb-rg-add-btn]")?.addEventListener("click", () => {
+      if (!state.roleGroupDraft) return;
+      const nameEl = root.querySelector("[data-gtb-rg-name]");
+      if (nameEl) state.roleGroupDraft.name = nameEl.value;
+      const sel = root.querySelector("[data-gtb-rg-add-select]");
+      const mid = sel?.value;
+      if (!mid || state.roleGroupDraft.memberIds.includes(mid)) return;
+      state.roleGroupDraft.memberIds.push(mid);
+      render();
+    });
+    for (const btn of root.querySelectorAll("[data-gtb-rg-move]")) {
+      btn.addEventListener("click", () => {
+        if (!state.roleGroupDraft) return;
+        const nameEl = root.querySelector("[data-gtb-rg-name]");
+        if (nameEl) state.roleGroupDraft.name = nameEl.value;
+        const [idxStr, deltaStr] = (btn.getAttribute("data-gtb-rg-move") || "").split(":");
+        const idx = Number.parseInt(idxStr, 10);
+        const delta = Number.parseInt(deltaStr, 10);
+        const targetIdx = idx + delta;
+        const list = state.roleGroupDraft.memberIds;
+        if (targetIdx < 0 || targetIdx >= list.length) return;
+        [list[idx], list[targetIdx]] = [list[targetIdx], list[idx]];
+        render();
+      });
+    }
+    for (const btn of root.querySelectorAll("[data-gtb-rg-remove-member]")) {
+      btn.addEventListener("click", () => {
+        if (!state.roleGroupDraft) return;
+        const nameEl = root.querySelector("[data-gtb-rg-name]");
+        if (nameEl) state.roleGroupDraft.name = nameEl.value;
+        const idx = Number.parseInt(btn.getAttribute("data-gtb-rg-remove-member") || "", 10);
+        if (Number.isInteger(idx) && idx >= 0) {
+          state.roleGroupDraft.memberIds.splice(idx, 1);
+          render();
+        }
+      });
+    }
+    root.querySelector("[data-gtb-rg-form]")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!state.roleGroupDraft || !state.scopeId) return;
+      const nameEl = root.querySelector("[data-gtb-rg-name]");
+      const name = (nameEl ? nameEl.value : state.roleGroupDraft.name || "").trim();
+      if (!name) return;
+      try {
+        const res = await invoke("roleGroups.save", {
+          scopeId: state.scopeId,
+          group: {
+            ...(state.roleGroupDraft.id ? { id: state.roleGroupDraft.id } : {}),
+            name,
+            memberIds: state.roleGroupDraft.memberIds,
+          },
+        });
+        applyMutationResponse(res);
+        state.roleGroupDraft = null;
+        render();
+        showToast(t("roleGroup.savedToast", { name: res.group?.name || name }));
+      } catch (error) {
+        state.error = actionError(error, t);
+        render();
+      }
+    });
+    for (const btn of root.querySelectorAll("[data-gtb-rg-delete]")) {
+      btn.addEventListener("click", async () => {
+        const gid = btn.getAttribute("data-gtb-rg-delete");
+        if (!gid || !state.scopeId) return;
+        try {
+          const res = await invoke("roleGroups.delete", { scopeId: state.scopeId, groupId: gid });
+          applyMutationResponse(res);
+          render();
+          showToast(t("roleGroup.deletedToast", { name: res.deleted?.name || gid }));
+        } catch (error) {
+          state.error = actionError(error, t);
+          render();
+        }
+      });
+    }
+
+    // Member Availability Override & Batch Drain bindings
+    for (const btn of root.querySelectorAll("[data-gtb-member-pause]")) {
+      btn.addEventListener("click", async () => {
+        const mid = btn.getAttribute("data-gtb-member-pause");
+        const member = activeMembers().find((m) => m.memberId === mid);
+        if (!mid || !state.scopeId) return;
+        try {
+          const res = await invoke("member.setAvailability", {
+            scopeId: state.scopeId,
+            memberId: mid,
+            available: false,
+            actor: "human",
+          });
+          applyMutationResponse(res);
+          render();
+          showToast(t("member.markedUnavailableToast", { name: member?.displayName || mid }));
+        } catch (error) {
+          state.error = actionError(error, t);
+          render();
+        }
+      });
+    }
+    for (const btn of root.querySelectorAll("[data-gtb-member-restore]")) {
+      btn.addEventListener("click", async () => {
+        const mid = btn.getAttribute("data-gtb-member-restore");
+        const member = activeMembers().find((m) => m.memberId === mid);
+        if (!mid || !state.scopeId) return;
+        try {
+          const res = await invoke("member.setAvailability", {
+            scopeId: state.scopeId,
+            memberId: mid,
+            available: true,
+            actor: "human",
+          });
+          applyMutationResponse(res);
+          render();
+          showToast(t("member.restoredAvailableToast", { name: member?.displayName || mid }));
+        } catch (error) {
+          state.error = actionError(error, t);
+          render();
+        }
+      });
+    }
+    for (const btn of root.querySelectorAll("[data-gtb-member-drain-open]")) {
+      btn.addEventListener("click", () => {
+        const mid = btn.getAttribute("data-gtb-member-drain-open");
+        state.drainDraft = state.drainDraft?.memberId === mid ? null : { memberId: mid, reason: "" };
+        render();
+        root.querySelector("[data-gtb-drain-reason]")?.focus();
+      });
+    }
+    root.querySelector("[data-gtb-drain-cancel]")?.addEventListener("click", () => {
+      state.drainDraft = null;
+      render();
+    });
+    const executeDrain = async (mid, actionMode) => {
+      if (!mid || !state.scopeId) return;
+      const reasonEl = root.querySelector("[data-gtb-drain-reason]");
+      const reason = reasonEl ? reasonEl.value.trim() : state.drainDraft?.reason || "";
+      try {
+        const res = await invoke("member.drain", {
+          scopeId: state.scopeId,
+          memberId: mid,
+          reason: reason || null,
+          action: actionMode,
+          actor: "human",
+          locale: state.locale,
+        });
+        applyMutationResponse(res);
+        state.drainDraft = null;
+        render();
+        const skippedCount = res.skipped?.length ?? 0;
+        showToast(
+          t("member.drainedToast", {
+            name: res.memberName || mid,
+            done: res.handedOff?.length ?? 0,
+            skipped: skippedCount > 0 ? t("member.drainedSkippedSuffix", { count: skippedCount }) : "",
+          }),
+        );
+      } catch (error) {
+        state.error = actionError(error, t);
+        render();
+      }
+    };
+    root.querySelector("[data-gtb-drain-form]")?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const mid = e.currentTarget.getAttribute("data-gtb-drain-form");
+      void executeDrain(mid, "wake");
+    });
+    for (const btn of root.querySelectorAll("[data-gtb-drain-queue]")) {
+      btn.addEventListener("click", () => {
+        const mid = btn.getAttribute("data-gtb-drain-queue");
+        void executeDrain(mid, "queue");
+      });
+    }
+
+    // Structured Handoff Modal bindings
+    for (const btn of root.querySelectorAll("[data-gtb-open-handoff]")) {
+      btn.addEventListener("click", () => {
+        const taskId = btn.getAttribute("data-gtb-open-handoff");
+        const task = state.board.tasks.find((item) => item.id === taskId);
+        if (!task) return;
+        const candidates = buildHandoffCandidates(task);
+        state.handoffModal = {
+          taskId,
+          toMemberId: candidates[0]?.member.memberId ?? "",
+          note: "",
+          busy: false,
+        };
+        state.showRoleGroupsModal = false;
+        render();
+      });
+    }
+    root.querySelector("[data-gtb-close-handoff]")?.addEventListener("click", () => {
+      state.handoffModal = null;
+      render();
+    });
+    root.querySelector("[data-gtb-handoff-backdrop]")?.addEventListener("click", (e) => {
+      if (e.target === e.currentTarget) {
+        state.handoffModal = null;
+        render();
+      }
+    });
+    root.querySelector("[data-gtb-handoff-target]")?.addEventListener("change", (e) => {
+      if (!state.handoffModal) return;
+      const noteEl = root.querySelector("[data-gtb-handoff-note]");
+      if (noteEl) state.handoffModal.note = noteEl.value;
+      state.handoffModal.toMemberId = e.target.value;
+      render();
+    });
+    const submitHandoff = async (actionMode) => {
+      const modal = state.handoffModal;
+      if (!modal || modal.busy || !state.scopeId) return;
+      const targetEl = root.querySelector("[data-gtb-handoff-target]");
+      const noteEl = root.querySelector("[data-gtb-handoff-note]");
+      const toMemberId = targetEl ? targetEl.value : modal.toMemberId;
+      const note = noteEl ? noteEl.value.trim() : modal.note || "";
+      if (!toMemberId) return;
+      modal.toMemberId = toMemberId;
+      modal.note = note;
+      modal.busy = true;
+      render();
+      try {
+        const res = await invoke("task.handoff", {
+          scopeId: state.scopeId,
+          taskId: modal.taskId,
+          toMemberId,
+          note: note || null,
+          action: actionMode,
+          actor: "human",
+          locale: state.locale,
+        });
+        applyMutationResponse(res);
+        state.handoffModal = null;
+        if (state.selectedTaskId === modal.taskId && res.task && !state.detailDirty) {
+          initDetailDraft(res.task);
+        }
+        render();
+        const shortId = res.task?.shortId ?? "?";
+        const name = res.toName || "";
+        if (res.wake?.blockedByLocalCli && res.wake?.handoffPrompt) {
+          const promptText = res.wake.handoffPrompt;
+          showToast(t("handoff.doneCopyToast", { shortId, name }), {
+            actionLabel: t("handoff.copyPrompt"),
+            onAction: async () => {
+              const ok = await copyToClipboard(promptText);
+              showToast(ok ? t("header.copied") : t("header.copyFailed"));
+            },
+          });
+        } else if (res.wake?.backgroundStarted) {
+          showToast(t("handoff.doneBgToast", { shortId, name }));
+        } else if (res.wake?.sent) {
+          showToast(t("handoff.doneWakeToast", { shortId, name }));
+        } else {
+          showToast(t("handoff.doneQueueToast", { shortId, name }));
+        }
+      } catch (error) {
+        if (state.handoffModal) state.handoffModal.busy = false;
+        state.error = actionError(error, t);
+        render();
+      }
+    };
+    root.querySelector("[data-gtb-handoff-form]")?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      void submitHandoff("wake");
+    });
+    for (const btn of root.querySelectorAll('[data-gtb-handoff-submit="queue"], [data-gtb-handoff-submit="background"]')) {
+      btn.addEventListener("click", () => {
+        const mode = btn.getAttribute("data-gtb-handoff-submit");
+        void submitHandoff(mode);
       });
     }
 
@@ -3101,6 +3980,7 @@ export function mountTaskBoardView({
       if (!title) return;
       const assignee =
         state.createDraft.assignee !== null ? state.createDraft.assignee : getDefaultCreateAssigneeId();
+      const roleGroupId = state.createDraft.roleGroupId || undefined;
       const priority = state.createDraft.priority || "normal";
       const blockedBy = parseBlockedByRows(state.createDraft.blockedByItems);
       const progressNote = state.createDraft.progressNote.trim();
@@ -3112,6 +3992,7 @@ export function mountTaskBoardView({
           scopeId: state.scopeId,
           title,
           assignee: assignee || undefined,
+          roleGroupId,
           priority,
           blockedBy: blockedBy.length > 0 ? blockedBy : undefined,
           progressNote: progressNote || undefined,
@@ -3712,6 +4593,7 @@ export function mountTaskBoardView({
               priority,
               blockedBy,
               assignee: assigneeVal || null,
+              roleGroupId: draft?.roleGroupId || null,
               needsHuman,
               progressNote: progressNote.trim() || null,
               detail: detail.trim() || null,
@@ -3820,6 +4702,22 @@ export function mountTaskBoardView({
       e.stopPropagation();
       e.stopImmediatePropagation?.();
     };
+
+    if (state.handoffModal) {
+      consumeEscape();
+      state.handoffModal = null;
+      render();
+      return;
+    }
+
+    if (state.showRoleGroupsModal) {
+      consumeEscape();
+      state.showRoleGroupsModal = false;
+      state.roleGroupDraft = null;
+      state.drainDraft = null;
+      render();
+      return;
+    }
 
     if (state.showMoreMenu) {
       consumeEscape();
