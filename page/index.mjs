@@ -6,6 +6,7 @@ import {
   escapeHtml,
   formatRelativeTime,
 } from "../shared/format.mjs";
+import { HELP_TABS, renderHelpGuideModal } from "../shared/help-guide.mjs";
 import { createPageNavigation } from "../shared/host-navigation.mjs";
 import { actionError, createTranslator } from "../shared/i18n.mjs";
 
@@ -40,6 +41,8 @@ export async function mount(root, api) {
     colorScheme: normalizeColorScheme(api.colorScheme),
     selectedNav: "needsHuman", // "needsHuman" | "active" | roomId
     showMcpPanel: true,
+    showHelpModal: false,
+    helpTab: "quickstart",
     snippetTab: "codex", // codex | claude | json | stdio | memoryRule
     overview: null,
     error: null,
@@ -837,6 +840,7 @@ export async function mount(root, api) {
           </div>
           <div class="gtbp-top-actions">
             <div data-gtbp-top-collab>${renderTopCollabToggle(overview)}</div>
+            <button type="button" class="gtb-btn-secondary" data-gtbp-open-help>${escapeHtml(t("page.helpBtn"))}</button>
             <button type="button" class="gtb-btn-secondary" data-gtbp-refresh>${escapeHtml(t("header.refresh"))}</button>
           </div>
         </header>
@@ -855,6 +859,17 @@ export async function mount(root, api) {
           </main>
         </div>
 
+        ${
+          state.showHelpModal
+            ? renderHelpGuideModal({
+                locale: state.locale,
+                activeTab: state.helpTab,
+                closeIconSvg: "×",
+                dataPrefix: "gtbp",
+              })
+            : ""
+        }
+
         <div class="gtb-toast${state.toast && typeof state.toast === "object" && state.toast.actionLabel ? " has-action" : ""}" data-gtbp-toast role="status" aria-live="polite"${state.toast ? "" : " hidden"}>${renderToastContent(state.toast)}</div>
       </div>
     `;
@@ -865,6 +880,30 @@ export async function mount(root, api) {
     root.querySelector("[data-gtbp-refresh]")?.addEventListener("click", () => {
       void refreshOverview();
     });
+
+    root.querySelector("[data-gtbp-open-help]")?.addEventListener("click", () => {
+      state.showHelpModal = true;
+      render();
+    });
+    root.querySelector("[data-gtbp-close-help]")?.addEventListener("click", () => {
+      state.showHelpModal = false;
+      render();
+    });
+    root.querySelector("[data-gtbp-help-backdrop]")?.addEventListener("click", (e) => {
+      if (e.target === e.currentTarget) {
+        state.showHelpModal = false;
+        render();
+      }
+    });
+    for (const btn of root.querySelectorAll("[data-gtbp-help-tab]")) {
+      btn.addEventListener("click", () => {
+        const nextTab = btn.getAttribute("data-gtbp-help-tab") || "quickstart";
+        if (HELP_TABS.includes(nextTab)) {
+          state.helpTab = nextTab;
+          render();
+        }
+      });
+    }
 
     bindMcpEvents();
 
@@ -1192,10 +1231,24 @@ export async function mount(root, api) {
         })
       : () => {};
 
+  const ownerDoc = root?.ownerDocument || document;
+  const onPageKeyDown = (e) => {
+    if (disposed || e.defaultPrevented || e.key !== "Escape") return;
+    if (state.showHelpModal) {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation?.();
+      state.showHelpModal = false;
+      render();
+    }
+  };
+  ownerDoc?.addEventListener?.("keydown", onPageKeyDown, true);
+
   await refreshOverview();
 
   return () => {
     disposed = true;
+    ownerDoc?.removeEventListener?.("keydown", onPageKeyDown, true);
     if (toastTimer) clearTimeout(toastTimer);
     if (groupsRefreshTimer) clearTimeout(groupsRefreshTimer);
     stopLocale();

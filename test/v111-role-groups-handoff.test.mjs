@@ -256,11 +256,11 @@ async function createSandboxHost({
   };
 }
 
-test("manifest.json v1.12.0 includes autoFailoverOnUnavailable (default false) and respects v0.70+ constraints", async () => {
+test("manifest.json v1.13.0 includes autoFailoverOnUnavailable (default false) and respects v0.70+ constraints", async () => {
   const manifest = JSON.parse(await readFile(path.join(rootDir, "manifest.json"), "utf8"));
   const pkg = JSON.parse(await readFile(path.join(rootDir, "package.json"), "utf8"));
-  assert.equal(manifest.version, "1.12.0");
-  assert.equal(pkg.version, "1.12.0");
+  assert.equal(manifest.version, "1.13.0");
+  assert.equal(pkg.version, "1.13.0");
   assert.equal("permissions" in manifest, false);
   assert.ok(manifest.description["zh-CN"].length <= 160);
   const failoverSchema = manifest.settingsSchema.find((s) => s.key === "autoFailoverOnUnavailable");

@@ -14,9 +14,9 @@ import { getGroupRoom, parseRolesSummaryMarkdown, readRolesSummaryMap } from "..
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 
-test("manifest.json v1.12.0 satisfies CodexHost v0.71+ summary budget", async () => {
+test("manifest.json v1.13.0 satisfies CodexHost v0.71+ summary budget", async () => {
   const manifest = JSON.parse(await readFile(path.join(rootDir, "manifest.json"), "utf8"));
-  assert.equal(manifest.version, "1.12.0");
+  assert.equal(manifest.version, "1.13.0");
   assert.equal("permissions" in manifest, false);
   assert.ok(manifest.description["zh-CN"].length <= 160);
 });

@@ -7,6 +7,7 @@ import {
   renderSafeMarkdown,
   resolveMemberAccentColor,
 } from "./format.mjs";
+import { HELP_TABS, renderHelpGuideModal } from "./help-guide.mjs";
 import { actionError, createTranslator } from "./i18n.mjs";
 import { MAX_QUERY_LENGTH, searchTasks } from "./task-query.mjs";
 
@@ -38,6 +39,13 @@ const CONTROLS_CHEVRON_SVG =
 const MORE_ICON_SVG =
   '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">' +
   '<circle cx="3.5" cy="8" r="1.25" fill="currentColor"/><circle cx="8" cy="8" r="1.25" fill="currentColor"/><circle cx="12.5" cy="8" r="1.25" fill="currentColor"/>' +
+  "</svg>";
+
+const HELP_ICON_SVG =
+  '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">' +
+  '<circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.4"/>' +
+  '<path d="M6.35 6.2a1.75 1.75 0 0 1 3.3.78c0 1.02-1.15 1.32-1.45 1.82-.12.2-.18.42-.18.7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>' +
+  '<circle cx="8" cy="11.45" r="0.8" fill="currentColor"/>' +
   "</svg>";
 
 const ARTIFACT_FILE_SVG =
@@ -392,6 +400,8 @@ export function mountTaskBoardView({
     roleGroupDraft: null,
     drainDraft: null,
     handoffModal: null,
+    showHelpModal: false,
+    helpTab: "quickstart",
     filter: "all",
     query: "",
     memberFilterId: null,
@@ -556,7 +566,8 @@ export function mountTaskBoardView({
       state.artifactPreview !== null ||
       state.showMoreMenu ||
       state.showRoleGroupsModal ||
-      state.handoffModal !== null
+      state.handoffModal !== null ||
+      state.showHelpModal
     ) {
       return true;
     }
@@ -2976,7 +2987,8 @@ export function mountTaskBoardView({
                     <div class="gtb-empty-title">${escapeHtml(state.board.tasks.length === 0 ? t("empty.title") : t("empty.filter"))}</div>
                     ${
                       state.board.tasks.length === 0
-                        ? `<p class="gtb-empty-body">${escapeHtml(t("empty.body"))}</p>`
+                        ? `<p class="gtb-empty-body">${escapeHtml(t("empty.body"))}</p>
+                           <button type="button" class="gtb-btn-subtle gtb-empty-reset-btn" data-gtb-open-help>${escapeHtml(t("empty.openHelp"))}</button>`
                         : `<button type="button" class="gtb-btn-ghost gtb-empty-reset-btn" data-gtb-reset-filters>${escapeHtml(t("empty.resetFilters"))}</button>`
                     }
                   </div>${filtered.map((task) => renderTaskCard(task, tasksByShortId)).join("")}`
@@ -3011,11 +3023,16 @@ export function mountTaskBoardView({
             </span>
             <button type="button" class="gtb-icon-btn gtb-header-icon-btn gtb-controls-toggle${controlsExpanded ? " is-active is-expanded" : ""}${hasActiveHiddenControls ? " has-indicator" : ""}" data-gtb-toggle-controls aria-expanded="${controlsExpanded ? "true" : "false"}" title="${escapeHtml(toggleControlsLabel)}" aria-label="${escapeHtml(toggleControlsLabel)}">${CONTROLS_CHEVRON_SVG}</button>
             <button type="button" class="gtb-icon-btn gtb-header-icon-btn" data-gtb-refresh title="${escapeHtml(t("header.refresh"))}" aria-label="${escapeHtml(t("header.refresh"))}">${REFRESH_ICON_SVG}</button>
+            <button type="button" class="gtb-icon-btn gtb-header-icon-btn${state.showHelpModal ? " is-active" : ""}" data-gtb-open-help title="${escapeHtml(t("header.help"))}" aria-label="${escapeHtml(t("header.help"))}">${HELP_ICON_SVG}</button>
             <div class="gtb-more-wrap" data-gtb-more-wrap>
               <button type="button" class="gtb-icon-btn gtb-header-icon-btn${state.showMoreMenu ? " is-active" : ""}" data-gtb-more-toggle aria-expanded="${state.showMoreMenu ? "true" : "false"}" title="${escapeHtml(t("header.moreTools"))}" aria-label="${escapeHtml(t("header.moreTools"))}">${MORE_ICON_SVG}</button>
               ${
                 state.showMoreMenu
                   ? `<div class="gtb-more-menu" role="menu">
+                      <button type="button" class="gtb-more-item" role="menuitem" data-gtb-open-help>
+                        <span class="gtb-more-item-title">${escapeHtml(t("header.help"))}</span>
+                        <span class="gtb-more-item-desc">${escapeHtml(t("header.helpDesc"))}</span>
+                      </button>
                       ${
                         state.mode === "group" && state.room
                           ? `<button type="button" class="gtb-more-item" role="menuitem" data-gtb-open-role-groups>
@@ -3081,6 +3098,15 @@ export function mountTaskBoardView({
 
         ${renderRoleGroupsModal()}
         ${renderHandoffModal()}
+        ${
+          state.showHelpModal
+            ? renderHelpGuideModal({
+                locale: state.locale,
+                activeTab: state.helpTab,
+                closeIconSvg: CLOSE_ICON_SVG,
+              })
+            : ""
+        }
 
         <div class="gtb-toast${state.toast && typeof state.toast === "object" && state.toast.actionLabel ? " has-action" : ""}" data-gtb-toast role="status" aria-live="polite"${state.toast ? "" : " hidden"}>${renderToastContent(state.toast)}</div>
       </div>
@@ -3550,6 +3576,35 @@ export function mountTaskBoardView({
     });
 
     // Role Groups & Member Availability Intervention modal bindings
+    for (const btn of root.querySelectorAll("[data-gtb-open-help]")) {
+      btn.addEventListener("click", () => {
+        state.showMoreMenu = false;
+        state.showRoleGroupsModal = false;
+        state.handoffModal = null;
+        state.showHelpModal = true;
+        render();
+      });
+    }
+    root.querySelector("[data-gtb-close-help]")?.addEventListener("click", () => {
+      state.showHelpModal = false;
+      render();
+    });
+    root.querySelector("[data-gtb-help-backdrop]")?.addEventListener("click", (e) => {
+      if (e.target === e.currentTarget) {
+        state.showHelpModal = false;
+        render();
+      }
+    });
+    for (const btn of root.querySelectorAll("[data-gtb-help-tab]")) {
+      btn.addEventListener("click", () => {
+        const nextTab = btn.getAttribute("data-gtb-help-tab") || "quickstart";
+        if (HELP_TABS.includes(nextTab)) {
+          state.helpTab = nextTab;
+          render();
+        }
+      });
+    }
+
     for (const btn of root.querySelectorAll("[data-gtb-open-role-groups]")) {
       btn.addEventListener("click", () => {
         state.showMoreMenu = false;
@@ -5008,6 +5063,13 @@ export function mountTaskBoardView({
       e.stopPropagation();
       e.stopImmediatePropagation?.();
     };
+
+    if (state.showHelpModal) {
+      consumeEscape();
+      state.showHelpModal = false;
+      render();
+      return;
+    }
 
     if (state.handoffModal) {
       consumeEscape();

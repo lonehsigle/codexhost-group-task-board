@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { TaskBoardStore, summarizeBoardCounts } from "../backend/store.mjs";
 import { mountTaskBoardView } from "../shared/board-view.mjs";
+import { HELP_TABS, renderHelpGuideModal } from "../shared/help-guide.mjs";
 
 function createRoot() {
   const elements = [];
@@ -244,4 +245,39 @@ test("rebuilt 3-way collab segmented control switches between manual, auto-dispa
   assert.equal(get("set-collab-manual").getAttribute("aria-pressed"), "true");
   assert.equal(get("toggle-background").getAttribute("aria-pressed"), "false");
   assert.equal(get("toggle-auto-failover"), null);
+});
+
+test("built-in plain-language user guide modal opens, switches all 5 scenario tabs, and closes cleanly", async (context) => {
+  const { get, root } = await mountBoard(context, true);
+  assert.equal(get("help-modal"), null);
+
+  // Open via header ? button
+  get("open-help").trigger("click");
+  assert.ok(get("help-modal"));
+  const tabs = root.querySelectorAll("[data-gtb-help-tab]");
+  assert.equal(tabs.length, HELP_TABS.length);
+  assert.equal(tabs[0].getAttribute("aria-selected"), "true");
+
+  // Switch to Artifacts tab
+  const artifactsTab = tabs.find((b) => b.getAttribute("data-gtb-help-tab") === "artifacts");
+  assert.ok(artifactsTab);
+  artifactsTab.trigger("click");
+  const updatedTabs = root.querySelectorAll("[data-gtb-help-tab]");
+  assert.equal(
+    updatedTabs.find((b) => b.getAttribute("data-gtb-help-tab") === "artifacts")?.getAttribute("aria-selected"),
+    "true",
+  );
+
+  // Close via close button
+  get("close-help").trigger("click");
+  assert.equal(get("help-modal"), null);
+
+  // Both zh-CN and en render all 5 tabs cleanly with plain-language copy
+  for (const locale of ["zh-CN", "en"]) {
+    for (const tab of HELP_TABS) {
+      const html = renderHelpGuideModal({ locale, activeTab: tab });
+      assert.match(html, /gtb-help-modal/u);
+      assert.match(html, /gtb-help-card/u);
+    }
+  }
 });
